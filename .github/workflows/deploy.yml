@@ -12,7 +12,7 @@ permissions:
 # Inline PowerShell runs with Proxy Terminal (proxsh) as GitHub runs it with pwsh: stopping at an error, and failing when
 # the last program did. Only steps using PowerShell's own modules (Azure's signing) still need pwsh.
 env:
-  VERSION: 0.4.33
+  VERSION: 0.4.34
 
 jobs:
   # The tests run side by side, each in its own job. The builds wait for all of them, as they sign and notarize what
@@ -22,9 +22,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12-22
+        with:
+          toolchain: stable
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, 2026-12-22
         with:
           # ort-sys links from its download folder, so that folder must be cached along with target/.
           prefix-key: v2-rust
@@ -47,9 +49,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12-22
+        with:
+          toolchain: stable
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, 2026-12-22
         with:
           # ort-sys links from its download folder, so that folder must be cached along with target/.
           prefix-key: v2-rust
@@ -64,9 +68,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12-22
+        with:
+          toolchain: stable
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, 2026-12-22
         with:
           # ort-sys links from its download folder, so that folder must be cached along with target/.
           prefix-key: v2-rust
@@ -89,9 +95,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12-22
+        with:
+          toolchain: stable
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, 2026-12-22
         with:
           # ort-sys links from its download folder, so that folder must be cached along with target/.
           prefix-key: v2-rust
@@ -116,9 +124,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12-22
+        with:
+          toolchain: stable
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, 2026-12-22
         with:
           prefix-key: v2-rust
           cache-directories: ~/AppData/Local/ort.pyke.io
@@ -129,12 +139,12 @@ jobs:
       - name: install packaging and signing tools
         shell: pwsh
         run: |
-          cargo install cargo-packager --locked
+          cargo install cargo-packager --version 0.11.8 --locked
           cargo install proxsh --locked
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-          Install-Module -Name Az.Accounts
-          Install-Module -Name Az.CodeSigning
-          Install-Module -Name TrustedSigning
+          Install-Module -Name Az.Accounts -RequiredVersion 5.5.5
+          Install-Module -Name Az.CodeSigning -RequiredVersion 0.2.2
+          Install-Module -Name TrustedSigning -RequiredVersion 0.5.8
       - name: build the app
         shell: proxsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; . ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{0}'))); exit $LASTEXITCODE"
         run: cargo build --release -p taskproxy-native --features web-view
@@ -190,9 +200,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12-22
+        with:
+          toolchain: stable
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, 2026-12-22
         with:
           # (Its own, so nothing built for the runner's macOS is kept)
           prefix-key: v3-rust-macos11
@@ -201,7 +213,7 @@ jobs:
             . -> target
       - name: install packaging tools
         run: |
-          cargo install cargo-packager --locked
+          cargo install cargo-packager --version 0.11.8 --locked
           cargo install proxsh --locked
       - name: build the app
         run: cargo build --release -p taskproxy-native --features web-view
@@ -249,9 +261,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12-22
+        with:
+          toolchain: stable
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, 2026-12-22
         with:
           prefix-key: v2-rust
           cache-directories: ~/.cache/ort.pyke.io
@@ -261,7 +275,7 @@ jobs:
         run: |
           sudo apt update
           sudo apt install build-essential curl wget file libgtk-3-dev libwebkit2gtk-4.1-dev glib-networking pkg-config libssl-dev
-          cargo install cargo-packager --locked
+          cargo install cargo-packager --version 0.11.8 --locked
           cargo install proxsh --locked
       - name: build the app
         run: cargo build --release -p taskproxy-native --features web-view
@@ -271,6 +285,7 @@ jobs:
         run: |
           mkdir -p ~/.cache/.cargo-packager/AppImage
           curl -fsSL -o ~/.cache/.cargo-packager/AppImage/AppRun-x86_64 https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          echo "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f  $HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64" | sha256sum -c -
           chmod 755 ~/.cache/.cargo-packager/AppImage/AppRun-x86_64
       # The AppImage's WebKit starts its helper programs from inside it (native/Cargo.toml's appimage section): this
       # repo's plugin, put where cargo-packager looks before it downloads one.
@@ -303,7 +318,7 @@ jobs:
           name: taskproxyartifactswindows
           path: bundle
       - name: SFTP upload
-        uses: garygrossgarten/github-action-scp@release
+        uses: garygrossgarten/github-action-scp@ed477632dd301838ec1bf5307febbd7ff8d2962f # release, 2026-12-22
         with:
           host: ${{ secrets.CDN_SERVER_DOMAIN }}
           username: ${{ secrets.CDN_SERVER_USER }}
@@ -321,7 +336,7 @@ jobs:
           name: taskproxyartifactsmac
           path: bundle
       - name: SFTP upload
-        uses: garygrossgarten/github-action-scp@release
+        uses: garygrossgarten/github-action-scp@ed477632dd301838ec1bf5307febbd7ff8d2962f # release, 2026-12-22
         with:
           host: ${{ secrets.CDN_SERVER_DOMAIN }}
           username: ${{ secrets.CDN_SERVER_USER }}
@@ -339,7 +354,7 @@ jobs:
           name: taskproxyartifactsubuntu
           path: bundle
       - name: SFTP upload
-        uses: garygrossgarten/github-action-scp@release
+        uses: garygrossgarten/github-action-scp@ed477632dd301838ec1bf5307febbd7ff8d2962f # release, 2026-12-22
         with:
           host: ${{ secrets.CDN_SERVER_DOMAIN }}
           username: ${{ secrets.CDN_SERVER_USER }}

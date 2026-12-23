@@ -2678,7 +2678,7 @@ pub(crate) async fn ai_write(
         let user = if let Some(repo_path) = repo_path {
             let files = request.files.clone();
             let blocks = task::spawn_blocking(move || {
-                let repository = Repository::open(&repo_path).map_err(|e| e.to_string())?;
+                let repository = crate::common::open_repo(&repo_path).map_err(|e| e.to_string())?;
                 change_blocks(&repository, &files)
             })
             .await
@@ -3293,7 +3293,7 @@ pub(crate) async fn ai_review(
         let scope = request.scope.clone();
         let files = request.files.clone();
         let blocks = task::spawn_blocking(move || {
-            let repository = Repository::open(&repo_path).map_err(|e| e.to_string())?;
+            let repository = crate::common::open_repo(&repo_path).map_err(|e| e.to_string())?;
             if scope == "project" {
                 project_blocks(&repository)
             } else {

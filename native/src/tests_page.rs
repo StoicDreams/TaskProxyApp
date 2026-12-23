@@ -828,7 +828,9 @@ impl TestsPage {
             let icon = if going { "hourglass|theme:info" } else { verdict_icon(row.verdict) };
             let chosen = self.chosen.as_deref() == Some(row.key.as_str());
             let draw = |ui: &mut Ui, depth: usize| crate::widgets::tree_row(ui, &crate::widgets::TreeRow { depth, icon, name: &row.label, folder: Some(&row.note), chosen, ignored: false, expanded: row.open, mark: None, unsaved: false });
-            let r = ui.push_id(("test-row", &row.key), |ui| {
+            // (Only the rows near what's in view are drawn: a project can have thousands of tests)
+            let wanted = chosen || self.ran.as_ref().is_some_and(|(key, _)| *key == row.key);
+            let r = ui.near_view(("test-row", &row.key), None, wanted, |ui| {
                 if !test {
                     return draw(ui, row.depth);
                 }
@@ -844,6 +846,7 @@ impl TestsPage {
                     draw(ui, 0)
                 })
             });
+            let Some(r) = r else { continue };
             if let Some((key, seen)) = &mut self.ran
                 && *key == row.key
             {
@@ -1446,7 +1449,8 @@ mod tests {
         let (run, last) = (format!("{RUN_TEST} test_n40"), format!("{LAST_RESULT} test_n40"));
         let in_sight = |h: &Harness| h.query(Role::Button, &run).is_some_and(|b| b.rect.min.y >= 0.0 && b.rect.max.y <= 600.0);
         for _ in 0..100 {
-            if h.get(Role::Button, &run).rect.max.y <= 595.0 {
+            // (Not drawn while it's far below what's in view)
+            if h.query(Role::Button, &run).is_some_and(|b| b.rect.max.y <= 595.0) {
                 break;
             }
             h.scroll_at(vec2(450.0, 400.0), vec2(0.0, -20.0)).step();

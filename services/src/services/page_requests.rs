@@ -368,7 +368,7 @@ pub async fn page_request(app: &AppCtx, text: String, page_values: Option<Map<St
         Some((host, port)) => crate::services::vpn::through(app, &host, port).await?.and_then(|(at, port)| format!("{at}:{port}").parse().ok()),
         None => None,
     };
-    let send = crate::os::HttpSend { method: request.method.clone(), url: request.url.clone(), headers: request.headers.clone(), body: request.body.clone().into_bytes(), most: MOST, timeout: TIMEOUT, via };
+    let send = crate::os::HttpSend { method: request.method.clone(), url: request.url.clone(), headers: request.headers.clone(), body: request.body.clone().into_bytes(), most: MOST, timeout: TIMEOUT, via, trust_cert: false };
     let started = Instant::now();
     let reply = crate::os::of(app).http_send(send).await?;
     let ms = started.elapsed().as_millis() as u64;

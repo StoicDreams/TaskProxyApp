@@ -114,6 +114,9 @@ pub fn split_peer(project: &str) -> Option<(&str, &str)> {
     project.strip_prefix(PEER)?.split_once('|')
 }
 
+/// The terminals whose output is taken in: those with a screen (the one shown, and any waiting for what's typed).
+type Watched = Arc<Mutex<std::collections::HashSet<Key>>>;
+
 /// Runs on other computers this one follows: by computer, project and terminal, the computer's name.
 type Followed = Arc<Mutex<HashMap<(String, String, String), String>>>;
 
@@ -543,6 +546,7 @@ pub struct Terminals {
     pub runs: Vec<Run>,
     pub selected: Option<(String, String)>,
     screens: HashMap<Key, Screen>,
+    watched: Watched,
     grid: TerminalGrid,
     view: TerminalViewState,
     pub live: String,
@@ -612,8 +616,9 @@ impl Terminals {
         let app_for_run_on = app.clone();
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
         let followed: Followed = Arc::default();
+        let watched: Watched = Arc::default();
         let listener = {
-            let (inbox, wake, followed) = (inbox.clone(), wake.clone(), followed.clone());
+            let (inbox, wake, followed, watched) = (inbox.clone(), wake.clone(), followed.clone(), watched.clone());
             taskproxy::events::listen(&app, move |event, payload| {
                 // Another computer's run followed here, as this computer's own
                 let from_peer = if event == "peer-event" { peer_event(&followed, payload) } else { None };
@@ -635,6 +640,8 @@ impl Terminals {
                     )
                 };
                 let incoming = match event {
+                    // (Another's output, many times a second, changes nothing shown: it's read when it's chosen)
+                    "terminal-data" if !watched.lock().is_ok_and(|w| w.contains(&key())) => return,
                     "run-changed" => Incoming::Changed {
                         key: key(),
                         run: Some(payload["run"].clone()).filter(|run| !run.is_null()),
@@ -661,6 +668,7 @@ impl Terminals {
             runs: Vec::new(),
             selected: None,
             screens: HashMap::new(),
+            watched,
             grid: TerminalGrid::default(),
             view: {
                 let mut view = TerminalViewState::default();
@@ -821,8 +829,19 @@ impl Terminals {
             .get(&key)
             .map(|screen| (screen.emulator.cols, screen.emulator.rows))
             .unwrap_or(START_SIZE);
+        // (The others' screens go: one is read again when it's chosen. One that may wait for an answer stays)
+        let runs = &self.runs;
+        self.screens.retain(|other, _| runs.iter().any(|run| run.key() == *other && run.running && run.interactive));
         self.screens.insert(key.clone(), Screen::new(cols, rows, run.0, run.1));
+        self.watch();
         self.load_output(&key);
+    }
+
+    /// Has the listener take the output of the terminals with a screen, and no other's.
+    fn watch(&self) {
+        if let Ok(mut watched) = self.watched.lock() {
+            *watched = self.screens.keys().cloned().collect();
+        }
     }
 
     fn load_output(&self, key: &Key) {
@@ -900,6 +919,7 @@ impl Terminals {
                     }
                     None => {
                         self.screens.remove(&key);
+                        self.watch();
                         if self.selected.as_ref() == Some(&key) {
                             self.selected = None;
                         }
@@ -2405,6 +2425,37 @@ mod tests {
         terminals.receive(Incoming::Data { key: key("build"), run: 7, seq: 7, data: String::from("seven") });
         terminals.receive(Incoming::Output { key: key("build"), output: Some(json!({ "run": 7, "seq": 5, "data": "all\r\n" })) });
         assert!(terminals.screens[&key("build")].loading, "read again");
+    }
+
+    /// Only a terminal with a screen has its output taken in: another's, printing many times a second, neither draws the
+    /// window again nor waits in the inbox; and choosing another terminal lets the last one's screen go.
+    #[tokio::test]
+    async fn output_of_a_terminal_not_shown_draws_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = woken.clone();
+        let mut terminals = Terminals::new(app.clone(), Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let ended = |id: &str| {
+            let mut run = run(id, true, 0, 1);
+            run["interactive"] = json!(false);
+            run
+        };
+        terminals.receive(Incoming::Runs(vec![ended("build"), ended("watch")]));
+        terminals.select(key("build"));
+        terminals.select(key("watch"));
+        assert_eq!(terminals.screens.keys().cloned().collect::<Vec<_>>(), [key("watch")]);
+        terminals.inbox.lock().unwrap().clear();
+        let print = |id: &str| taskproxy::shell_view::testing::send_event(&app, "terminal-data", json!({ "projectId": "p", "terminalId": id, "run": 1, "seq": 1, "data": "x" }));
+        let before = woken.load(std::sync::atomic::Ordering::SeqCst);
+        let data = |t: &Terminals| t.inbox.lock().unwrap().iter().filter(|i| matches!(i, Incoming::Data { .. })).count();
+        print("build");
+        assert_eq!(data(&terminals), 0);
+        print("watch");
+        assert_eq!(data(&terminals), 1);
+        assert!(woken.load(std::sync::atomic::Ordering::SeqCst) > before);
     }
 
     /// A kept output for the run before the one shown, asked before the new run started, is read again rather than

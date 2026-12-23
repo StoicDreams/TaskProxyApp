@@ -13,6 +13,12 @@ use taskproxy::commands::Args;
 use taskproxy::shell_view::ProjectEntry;
 
 const STATUS_EVERY: Duration = Duration::from_secs(30);
+
+/// How long after asking it's asked again, when the answer took `took`: longer when many or large projects take long
+/// to look at, so that takes a small part of the time.
+fn again_after(took: Duration) -> Duration {
+    (took * 20).clamp(STATUS_EVERY, STATUS_EVERY * 10)
+}
 const FETCH_EVERY: Duration = Duration::from_secs(300);
 
 enum Incoming {
@@ -45,6 +51,8 @@ pub struct ProjectPicker {
     /// The projects the icons were read for.
     icons_for: Vec<String>,
     asked: Option<Instant>,
+    /// How long after that it's asked again (`again_after`).
+    again: Duration,
     fetched: Option<Instant>,
     /// The number of the last status ask and icon read: an answer to an older one, landing after it, is let go.
     status_asked: u64,
@@ -104,6 +112,7 @@ impl ProjectPicker {
             stale: Vec::new(),
             icons_for: Vec::new(),
             asked: None,
+            again: STATUS_EVERY,
             fetched: None,
             status_asked: 0,
             icons_asked: 0,
@@ -141,7 +150,12 @@ impl ProjectPicker {
         let items: Vec<Incoming> = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         for item in items {
             match item {
-                Incoming::Status(n, v) if n == self.status_asked => self.status = v,
+                Incoming::Status(n, v) if n == self.status_asked => {
+                    self.status = v;
+                    let took = self.asked.map(|at| at.elapsed()).unwrap_or_default();
+                    self.again = again_after(took);
+                    self.wake_after(self.again.saturating_sub(took));
+                }
                 Incoming::Ci(n, v) if n == self.status_asked => self.ci = v,
                 Incoming::Status(..) | Incoming::Ci(..) => {}
                 Incoming::One(ci, path, value) => crate::git::set_project_value(if ci { &mut self.ci } else { &mut self.status }, path, value),
@@ -167,19 +181,25 @@ impl ProjectPicker {
             self.fetched = Some(Instant::now());
             self.call("fetch_project_remotes", json!({}), |_| Some(Incoming::Fetched));
         }
-        if self.asked.is_none_or(|at| at.elapsed() >= STATUS_EVERY) {
+        if self.asked.is_none_or(|at| at.elapsed() >= self.again) {
             self.asked = Some(Instant::now());
             let repo = self.current_repo();
             self.status_asked += 1;
             let n = self.status_asked;
             self.call("get_project_git_status", json!({ "currentRepo": repo }), move |r| r.ok().map(|v| Incoming::Status(n, v)));
             self.call("get_project_ci_status", json!({ "currentRepo": repo }), move |r| r.ok().map(|v| Incoming::Ci(n, v)));
-            let wake = self.wake.clone();
-            taskproxy::app::spawn(async move {
-                tokio::time::sleep(STATUS_EVERY).await;
-                wake();
-            });
+            // (Unanswered, it's asked again then)
+            self.again = STATUS_EVERY;
+            self.wake_after(STATUS_EVERY);
         }
+    }
+
+    fn wake_after(&self, wait: Duration) {
+        let wake = self.wake.clone();
+        taskproxy::app::spawn(async move {
+            tokio::time::sleep(wait).await;
+            wake();
+        });
     }
 
     /// Reads every project's icon again (a project's icon was changed).
@@ -260,6 +280,14 @@ mod tests {
     use fabric_ui::Harness;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    /// Projects that take long to look at are looked at less often, never less than every five minutes.
+    #[test]
+    fn projects_slow_to_look_at_are_looked_at_less_often() {
+        assert_eq!(again_after(Duration::from_millis(200)), STATUS_EVERY);
+        assert_eq!(again_after(Duration::from_secs(4)), Duration::from_secs(80));
+        assert_eq!(again_after(Duration::from_secs(600)), Duration::from_secs(300));
+    }
 
     #[test]
     fn the_picker_lists_the_projects_and_says_which_was_picked() {

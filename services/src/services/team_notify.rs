@@ -181,7 +181,7 @@ async fn send(app: &AppCtx, kind: &str, url: &str, text: &str) -> Result<(), Str
     }
     let text = crate::services::secrets::redact_text(text, &crate::services::secrets::known_values_now(app));
     let body = payload(kind, &text).to_string().into_bytes();
-    let send = crate::os::HttpSend { method: String::from("POST"), url: url.to_string(), headers: vec![(String::from("Content-Type"), String::from("application/json"))], body, most: 64 * 1024, timeout: Duration::from_secs(20), via: None };
+    let send = crate::os::HttpSend { method: String::from("POST"), url: url.to_string(), headers: vec![(String::from("Content-Type"), String::from("application/json"))], body, most: 64 * 1024, timeout: Duration::from_secs(20), via: None, trust_cert: false };
     // (Why it couldn't be sent names the address asked, which is the channel's key whether or not its variable is
     // marked secret: it's never said, here or to a browser)
     let reply = crate::os::of(app).http_send(send).await.map_err(|err| without_address(&err, url))?;

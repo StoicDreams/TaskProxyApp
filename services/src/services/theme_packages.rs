@@ -305,6 +305,9 @@ pub(crate) async fn theme_install(app_handle: AppCtx, id: String) -> Result<Them
     let entry = catalog.into_iter().find(|entry| entry.id == id).ok_or_else(|| format!("{id} is not in the theme catalog."))?;
     let body = download(os.as_ref(), &entry.package).await?;
     let package = verify_package(&entry, &body, &app_public_key(&app_handle)?)?;
+    if let Some(had) = installed().iter().find(|had| had.id == package.id) {
+        super::self_update::not_older(&package.name, &package.version, &had.version)?;
+    }
     save(&folder(&app_handle)?, &package.id, &body)?;
     Ok(package)
 }

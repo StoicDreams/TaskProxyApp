@@ -15,6 +15,7 @@ use fabric_ui::widgets::{SplitPane, TabBarOptions};
 use fabric_ui::{Role, Ui};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
@@ -102,7 +103,7 @@ struct OpenChat {
     project: String,
     name: String,
     /// As `ai_chat_get` gave it, read again when it ends a reply.
-    chat: Option<Value>,
+    chat: Option<Rc<Value>>,
     reading: bool,
     /// What's shown is read again, and how many reads were asked for: an earlier one answering late is left.
     stale: bool,
@@ -320,9 +321,11 @@ impl ChatsPanel {
                     if let Some(running) = self.running.iter_mut().find(|r| r["chat"].as_str() == Some(chat.as_str()))
                         && number > running["written"].as_u64().unwrap_or(0)
                     {
-                        let mut written = running["text"].as_str().unwrap_or_default().to_string();
-                        written.push_str(&text);
-                        running["text"] = json!(written);
+                        // (Added to where it is, not copied whole for each piece)
+                        match &mut running["text"] {
+                            Value::String(written) => written.push_str(&text),
+                            other => *other = json!(text),
+                        }
                         running["written"] = json!(number);
                         running["state"] = json!("writing");
                     }
@@ -335,11 +338,11 @@ impl ChatsPanel {
                                 let name = found["chat"]["name"].as_str().unwrap_or(&chat.name).to_string();
                                 renamed |= name != chat.name;
                                 chat.name = name;
-                                chat.chat = Some(found);
+                                chat.chat = Some(Rc::new(found));
                             }
                             Err(err) => {
                                 chat.note = Some(err);
-                                chat.chat = Some(json!({ "missing": true }));
+                                chat.chat = Some(Rc::new(json!({ "missing": true })));
                             }
                         }
                     }
@@ -382,7 +385,7 @@ impl ChatsPanel {
                             if result.is_ok()
                                 && let Some(found) = chat.chat.as_mut().filter(|f| f["chat"].is_object())
                             {
-                                found["chat"][what] = to;
+                                Rc::make_mut(found)["chat"][what] = to;
                             }
                         }
                         chat.read_again();
@@ -790,19 +793,18 @@ impl ChatsPanel {
         let mut link = None;
         let room = height.unwrap_or_else(|| (ui.available_height() - chat.input_height).max(LEAST_MESSAGES));
         ui.scroll_area(("ai-chat-messages", chat.id.as_str()), room, |ui| {
+            // (Only those near what's in view are drawn, however long the chat)
             for (n, message) in found["chat"]["messages"].as_array().into_iter().flatten().enumerate() {
-                ui.push_id(("message", n), |ui| {
-                    if let Some(followed) = message_ui(ui, message) {
-                        link = Some(followed);
-                    }
-                });
+                if let Some(Some(followed)) = ui.near_view(("message", n), None, false, |ui| message_ui(ui, message)) {
+                    link = Some(followed);
+                }
             }
             if let Some(running) = &running {
                 ui.add_space(crate::layout::ROW_GAP);
                 crate::widgets::strong(ui, &model_line(running));
                 let written = running["text"].as_str().unwrap_or_default();
                 if !written.is_empty() {
-                    crate::webui_md::markdown_read_ui(ui, written, crate::webui_md::Reading::WEB);
+                    crate::webui_md::markdown_growing_ui(ui, &chat.id, written, crate::webui_md::Reading::WEB);
                 }
                 ui.weak(&state_text(running));
                 if running["inAuto"] == true && found["chat"]["auto"] == false {
@@ -815,8 +817,13 @@ impl ChatsPanel {
                         ui.wrapped_label(&format!("Auto left this to you: {why}"));
                     }
                     if let Some(input) = waiting.get("input").filter(|i| !i.is_null()) {
-                        ui.collapsing("What it would use", false, |ui| {
-                            ui.small(&serde_json::to_string_pretty(input).unwrap_or_default());
+                        // (Open, unless the line above already says all of it: a file's new text was closed away beside
+                        // Allow, 2026-12-22)
+                        let told = matches!(waiting.get("tool").and_then(Value::as_str), Some("run_command" | "read_file" | "Bash" | "WebFetch" | "WebSearch"));
+                        ui.collapsing("What it would use", !told, |ui| {
+                            ui.scroll_area("would-use", 240.0, |ui| {
+                                ui.small(&would_use(input));
+                            });
                         });
                     }
                     let (deny, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Deny", "secondary").clicked(), &[Action::icon("Allow", "check", "success")]);
@@ -944,10 +951,10 @@ fn message_ui(ui: &mut Ui, message: &Value) -> Option<String> {
     let mut link = None;
     ui.add_space(crate::layout::ROW_GAP);
     let reply = message["role"] == "assistant";
-    let pieces = message["pieces"].as_array().cloned().unwrap_or_default();
+    let pieces = message["pieces"].as_array().map(Vec::as_slice).unwrap_or_default();
     // (What Task Proxy gave back from a tool is shown under the call, not as the user's)
     if !reply && pieces.iter().all(|p| p["type"] == "toolResult") {
-        for piece in &pieces {
+        for piece in pieces {
             tool_result_ui(ui, piece);
         }
         return None;
@@ -1042,6 +1049,15 @@ fn same_path(a: &str, b: &str) -> bool {
 
 fn project_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
+}
+
+/// What a tool was given, each part under its name as its own text, with nothing in it hidden.
+fn would_use(input: &Value) -> String {
+    let shown = match input.as_object() {
+        Some(parts) => parts.iter().map(|(name, value)| format!("{name}:\n{}", value.as_str().map(str::to_string).unwrap_or_else(|| serde_json::to_string_pretty(value).unwrap_or_default()))).collect::<Vec<_>>().join("\n\n"),
+        None => serde_json::to_string_pretty(input).unwrap_or_default(),
+    };
+    taskproxy::common::plainly(&shown)
 }
 
 #[cfg(test)]
@@ -1162,6 +1178,32 @@ mod tests {
         h.click(Role::ListBoxOption, "Ask First").step();
         crate::ui::settle(&mut h);
         assert_eq!(kept().await, json!(false));
+    }
+
+    /// A long chat draws only the messages near what's in view; what a tool would do is open beside Allow, unless the
+    /// line above says all of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_chat_draws_only_whats_near_the_view_and_shows_what_it_asks_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = played(dir.path(), &dir.path().join("shop"), |_| 0).await;
+        let (panel, mut h) = panel_harness(&app);
+        crate::ui::settle(&mut h);
+        let messages: Vec<Value> = (0..600).map(|n| json!({ "role": if n % 2 == 0 { "user" } else { "assistant" }, "modelName": "opus", "pieces": [{ "type": "text", "text": format!("Message {n}.") }] })).collect();
+        let mut chat = OpenChat::new("c".into(), "/shop".into(), "Long".into());
+        chat.chat = Some(Rc::new(json!({ "trusted": true, "chat": { "name": "Long", "messages": messages, "auto": false } })));
+        panel.borrow_mut().open.push(chat);
+        panel.borrow_mut().at = 1;
+        h.steps(3);
+        let drawn = h.tree().dump().matches("Paragraph \"Message ").count();
+        assert!(h.query(Role::Paragraph, "Message 0.").is_some() && drawn < 150, "{drawn}: {}", h.tree().dump());
+        // What it asks to do is beside Allow
+        panel.borrow_mut().open[0].chat = Some(Rc::new(json!({ "trusted": true, "chat": { "name": "Long", "messages": [], "auto": false } })));
+        for (tool, open) in [("write_file", true), ("run_command", false)] {
+            panel.borrow_mut().running = vec![json!({ "chat": "c", "text": "", "state": "waiting", "waiting": { "tool": tool, "about": "change a.txt", "input": { "text": "the new text" } } })];
+            h.steps(3);
+            assert!(h.query(Role::Button, "Allow").is_some(), "{}", h.tree().dump());
+            assert_eq!(h.tree().dump().contains("the new text"), open, "{tool}: {}", h.tree().dump());
+        }
     }
 
     /// Add Files opens a dialog, and neither it, many files nor a short panel puts the message field or Send out of

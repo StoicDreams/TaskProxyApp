@@ -768,6 +768,22 @@ pub fn mark_title(mark: char) -> &'static str {
     }
 }
 
+/// How much room a `tree_row` takes, with the space after it (`Ui::near_view`'s height).
+pub fn tree_row_room(ui: &Ui) -> f32 {
+    ui.theme().row_height + 4.0 + ui.theme().item_spacing.y
+}
+
+/// A `tree_row` drawn under `source` when it's near what's in view (or `always`): its widget's id either way, and
+/// what happened to it when it was drawn.
+pub fn tree_row_near(ui: &mut Ui, source: impl std::hash::Hash, always: bool, row: impl FnOnce(&mut Ui) -> Response) -> (fabric_ui::Id, Option<Response>) {
+    let room = tree_row_room(ui);
+    match ui.near_view(&source, Some(room), always, row) {
+        Some(r) => (r.id, Some(r)),
+        // (The first widget drawn there is the row)
+        None => (ui.push_id(&source, |ui| ui.next_id()), None),
+    }
+}
+
 /// A row of a file tree: its icon, name (and folder), and on the right its git mark and a dot when it has changes
 /// not saved. A screen reader reads it as a tree item, selected when chosen and saying whether a folder is open.
 pub fn tree_row(ui: &mut Ui, row: &TreeRow) -> Response {

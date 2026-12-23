@@ -124,13 +124,126 @@ pub fn markdown_ui(ui: &mut Ui, text: &str) -> Option<String> {
 /// link clicked in it.
 pub fn markdown_read_ui(ui: &mut Ui, text: &str, reading: Reading) -> Option<String> {
     let blocks = parsed(text, reading);
+    blocks_ui(ui, text, &blocks, reading)
+}
+
+/// Markdown still being written (an AI's reply, its text so far), drawn as `markdown_read_ui` draws it; `of` names
+/// what it's the text of. A long one is read again ten times a second at most, and none of its versions is kept.
+pub fn markdown_growing_ui(ui: &mut Ui, of: &str, text: &str, reading: Reading) -> Option<String> {
+    let (blocks, again) = growing(of, text, reading);
+    if let Some(seconds) = again {
+        ui.request_repaint_after(seconds);
+    }
+    blocks_ui(ui, text, &blocks, reading)
+}
+
+/// Draws `blocks`, read from `text`.
+fn blocks_ui(ui: &mut Ui, text: &str, blocks: &[fabric_ui::widgets::MarkdownBlock], reading: Reading) -> Option<String> {
     let mut style = web_style(ui, reading.front_matter);
     style.found = found_now();
-    let r = ui.markdown_view_response(&blocks, &style, &mut CodeBlocks);
+    style.clickable_tasks = TASKS.get();
+    let r = ui.markdown_view_response(blocks, &style, &mut CodeBlocks);
+    if let Some(task) = r.toggled {
+        TICKED.set(Some(Ticked { text: text.as_ptr() as usize, task }));
+    }
     if let Some(rect) = r.found {
         saw_found(rect);
     }
     r.clicked
+}
+
+/// A task's box clicked in markdown drawn inside `with_tasks`: the text it's in (by where that is in memory, which
+/// tells apart two texts that say the same) and its number among that text's tasks, from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticked {
+    text: usize,
+    pub task: usize,
+}
+
+impl Ticked {
+    /// Its number in a text made of `parts` in order, each drawn from the very text given here, each part's tasks
+    /// counted by `tasks`. None when it's in none of them.
+    pub fn number_in<'a>(self, parts: impl IntoIterator<Item = &'a str>, mut tasks: impl FnMut(&'a str) -> usize) -> Option<usize> {
+        let mut before = 0;
+        for part in parts {
+            if part.as_ptr() as usize == self.text {
+                return Some(before + self.task);
+            }
+            before += tasks(part);
+        }
+        None
+    }
+}
+
+thread_local! {
+    /// Whether tasks' boxes in the markdown drawn now can be clicked (inside `with_tasks`), and the one that was.
+    static TASKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TICKED: std::cell::Cell<Option<Ticked>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `draw` with the boxes of tasks (`- [ ]`) clickable in the markdown it draws: what it gives, and the task
+/// clicked, for the caller to write into the markdown (`toggle_task` and the like) and save. Only for markdown the
+/// person can change where it's shown: elsewhere (help, an AI's reply, release notes) the boxes only show their state.
+pub fn with_tasks<R>(draw: impl FnOnce() -> R) -> (R, Option<Ticked>) {
+    tasks_clickable(true, draw)
+}
+
+fn tasks_clickable<R>(clickable: bool, draw: impl FnOnce() -> R) -> (R, Option<Ticked>) {
+    let (was, before) = (TASKS.replace(clickable), TICKED.take());
+    let r = draw();
+    TASKS.set(was);
+    (r, TICKED.replace(before))
+}
+
+/// Draws `text` by its `parts` (as `Ticked::number_in` takes them), a task clicked in one said as the whole text's.
+pub fn with_tasks_of<'a, R>(text: &str, parts: impl IntoIterator<Item = &'a str>, tasks: impl FnMut(&'a str) -> usize, draw: impl FnOnce() -> R) -> R {
+    let (r, ticked) = tasks_clickable(TASKS.get(), draw);
+    if let Some(task) = ticked.and_then(|t| t.number_in(parts, tasks)) {
+        TICKED.set(Some(Ticked { text: text.as_ptr() as usize, task }));
+    }
+    r
+}
+
+/// Whether each task in `text` is done, in order, as `markdown_read_ui` numbers them.
+pub fn markdown_tasks(text: &str, reading: Reading) -> Vec<bool> {
+    fabric_ui::widgets::task_states(&read(text, reading))
+}
+
+/// Whether each task in `text` is done, in order, as `prose_ui` numbers them: those in Web UI's tabs and segments too,
+/// shown or not.
+pub fn prose_tasks(text: &str, reading: Reading) -> Vec<bool> {
+    let blocks = parse(text);
+    let mut out = Vec::new();
+    for (text, reading) in markdown_of(&blocks, reading) {
+        out.extend(markdown_tasks(text, reading));
+    }
+    out
+}
+
+/// `text`, markdown `markdown_ui` draws, with its task number `task` ticked or unticked.
+pub fn toggle_markdown_task(text: &str, task: usize) -> Option<String> {
+    fabric_ui::widgets::toggle_task_read(text, task, |text| markdown_tasks(text, Reading::WEB))
+}
+
+/// `text` with its task number `task`, as `prose_ui` numbers them, ticked or unticked. None when the text has no such
+/// task.
+pub fn toggle_prose_task(text: &str, task: usize, reading: Reading) -> Option<String> {
+    fabric_ui::widgets::toggle_task_read(text, task, |text| prose_tasks(text, reading))
+}
+
+/// The markdown in `blocks` in order, each with how `draw` reads it.
+fn markdown_of<'a, 'r>(blocks: &'a [Block], reading: Reading<'r>) -> Vec<(&'a str, Reading<'r>)> {
+    let inner = Reading { front_matter: false, ..reading };
+    let mut out = Vec::new();
+    for (k, block) in blocks.iter().enumerate() {
+        match block {
+            Block::Markdown(text) => out.push((text.as_str(), if k == 0 { reading } else { inner })),
+            Block::Segment(blocks) => out.extend(markdown_of(blocks, inner)),
+            Block::Tabs { tabs, .. } => tabs.iter().for_each(|(_, blocks)| out.extend(markdown_of(blocks, inner))),
+            _ => {}
+        }
+    }
+    out
 }
 
 thread_local! {
@@ -162,8 +275,9 @@ pub fn saw_found(rect: fabric_ui::Rect) {
     });
 }
 
-/// How many texts' markdown is kept read, before all are let go.
+/// How many texts' markdown is kept read, and how many bytes of text, before all are let go.
 const MOST_PARSED: usize = 2048;
+const MOST_PARSED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Markdown read, kept by a hash of how it was read and its text, with the text to be sure.
 type Parsed = HashMap<u64, (String, std::rc::Rc<Vec<fabric_ui::widgets::MarkdownBlock>>)>;
@@ -172,6 +286,48 @@ thread_local! {
     /// Markdown read, by its text: drawn every frame, it's read once (2026-12-06: a long page's segments were read
     /// again each frame).
     static PARSED: RefCell<Parsed> = RefCell::new(HashMap::new());
+    /// The bytes of text in `PARSED`.
+    static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Texts still being written, by what they're of (`markdown_growing_ui`): each as last read, and when.
+    static GROWING: RefCell<HashMap<String, Growing>> = RefCell::new(HashMap::new());
+}
+
+/// A text still being written, as last read.
+struct Growing {
+    text: String,
+    blocks: std::rc::Rc<Vec<fabric_ui::widgets::MarkdownBlock>>,
+    at: std::time::Instant,
+}
+
+/// How long a text being written is shown as last read before it's read again, once it's longer than
+/// `READ_AT_ONCE`: read whole for every piece that came, a long reply took more of the processor the longer it got.
+const READ_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+const READ_AT_ONCE: usize = 4096;
+
+/// How many texts being written are kept as last read.
+const MOST_GROWING: usize = 16;
+
+/// The blocks of the text being written as `of`, read again at most ten times a second once it's long, and the
+/// seconds until it is read again when there's more of it than is shown.
+fn growing(of: &str, text: &str, reading: Reading) -> (std::rc::Rc<Vec<fabric_ui::widgets::MarkdownBlock>>, Option<f64>) {
+    GROWING.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if let Some(last) = kept.get(of) {
+            if last.text == text {
+                return (last.blocks.clone(), None);
+            }
+            let since = last.at.elapsed();
+            if text.len() > READ_AT_ONCE && since < READ_AGAIN && text.starts_with(&last.text) {
+                return (last.blocks.clone(), Some((READ_AGAIN - since).as_secs_f64()));
+            }
+        }
+        if kept.len() >= MOST_GROWING && !kept.contains_key(of) {
+            kept.clear();
+        }
+        let blocks = read(text, reading);
+        kept.insert(of.to_string(), Growing { text: text.to_string(), blocks: blocks.clone(), at: std::time::Instant::now() });
+        (blocks, None)
+    })
 }
 
 /// `text` with each emoji shortcode (`:rocket:`) as its emoji, as Web UI's markdown and GitHub show them, except in
@@ -240,21 +396,31 @@ fn parsed(text: &str, reading: Reading) -> std::rc::Rc<Vec<fabric_ui::widgets::M
         {
             return blocks.clone();
         }
-        if kept.len() >= MOST_PARSED {
+        let bytes = PARSED_BYTES.get() + text.len();
+        if kept.len() >= MOST_PARSED || bytes > MOST_PARSED_BYTES {
             kept.clear();
+            PARSED_BYTES.set(text.len());
+        } else {
+            PARSED_BYTES.set(bytes);
         }
-        let links = match reading.base {
-            Some(base) => fabric_ui::widgets::MarkdownLinks { base: Some(base), schemes: if base.starts_with(APP_BASE) { &APP_SCHEMES } else { &FILE_SCHEMES } },
-            None => fabric_ui::widgets::MarkdownLinks::default(),
-        };
-        let line_breaks = if reading.joined { fabric_ui::widgets::LineBreaks::Joined } else { fabric_ui::widgets::LineBreaks::Paragraphs };
-        let options = fabric_ui::widgets::MarkdownOptions { links, line_breaks, front_matter: reading.front_matter };
-        let blocks = std::rc::Rc::new(fabric_ui::widgets::markdown_blocks(&with_emoji(text), &options));
-        #[cfg(test)]
-        MARKDOWN_READ.with(|n| n.set(n.get() + 1));
+        let blocks = read(text, reading);
         kept.insert(key, (text.to_string(), blocks.clone()));
         blocks
     })
+}
+
+/// Reads `text`'s markdown blocks as `reading` says.
+fn read(text: &str, reading: Reading) -> std::rc::Rc<Vec<fabric_ui::widgets::MarkdownBlock>> {
+    let links = match reading.base {
+        Some(base) => fabric_ui::widgets::MarkdownLinks { base: Some(base), schemes: if base.starts_with(APP_BASE) { &APP_SCHEMES } else { &FILE_SCHEMES } },
+        None => fabric_ui::widgets::MarkdownLinks::default(),
+    };
+    let line_breaks = if reading.joined { fabric_ui::widgets::LineBreaks::Joined } else { fabric_ui::widgets::LineBreaks::Paragraphs };
+    let options = fabric_ui::widgets::MarkdownOptions { links, line_breaks, front_matter: reading.front_matter };
+    let blocks = std::rc::Rc::new(fabric_ui::widgets::markdown_blocks(&with_emoji(text), &options));
+    #[cfg(test)]
+    MARKDOWN_READ.with(|n| n.set(n.get() + 1));
+    blocks
 }
 
 #[cfg(test)]
@@ -298,6 +464,7 @@ fn web_style(ui: &Ui, front_matter: bool) -> fabric_ui::widgets::MarkdownStyle {
         front_matter,
         selectable: false,
         found: None,
+        clickable_tasks: false,
     }
 }
 
@@ -699,7 +866,14 @@ pub fn parsed_blocks(text: &str) -> std::rc::Rc<Vec<Block>> {
 /// nothing. `file` names its tabs chosen. A link clicked in it.
 pub fn prose_ui(ui: &mut Ui, file: &str, text: &str, reading: Reading) -> Option<String> {
     let blocks = parsed_blocks(text);
-    read_ui(ui, file, &blocks, reading)
+    let (link, ticked) = tasks_clickable(TASKS.get(), || read_ui(ui, file, &blocks, reading));
+    if let Some(ticked) = ticked {
+        let texts = markdown_of(&blocks, reading);
+        if let Some(task) = ticked.number_in(texts.iter().map(|(text, _)| *text), |text| markdown_tasks(text, reading).len()) {
+            TICKED.set(Some(Ticked { text: text.as_ptr() as usize, task }));
+        }
+    }
+    link
 }
 
 /// Draws `blocks`, `file` naming them for the tabs chosen. A link clicked in them, for the caller to follow.
@@ -730,7 +904,8 @@ fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, reading:
             // (The app's own components are drawn only by the app's screens)
             Block::Data { .. } | Block::Help { .. } | Block::Component(_) => {}
             Block::Remote(url) => match remote(url) {
-                Some(Ok(inner)) => draw(ui, url, &inner, &mut 0, Reading::WEB),
+                // (Another's document: its boxes only show their state)
+                Some(Ok(inner)) => tasks_clickable(false, || draw(ui, url, &inner, &mut 0, Reading::WEB)).0,
                 Some(Err(err)) => {
                     crate::widgets::alert(ui, &err, "warning", false);
                 }
@@ -749,7 +924,7 @@ fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, reading:
                     CHOSEN.with(|c| c.borrow_mut().insert(key, chosen));
                 }
                 if let Some((_, inner)) = tabs.get(chosen) {
-                    draw(ui, file, inner, counter, inner_reading);
+                    ui.push_id(("tab", which, chosen), |ui| draw(ui, file, inner, counter, inner_reading));
                 }
             }
         }
@@ -789,6 +964,36 @@ mod tests {
     fn a_wide_space_in_an_indent_is_never_cut_inside() {
         assert_eq!(dedent("  one\n\u{3000}two\n   three"), "one\ntwo\n three");
         assert_eq!(parse("<webui-alert>\n  Hi\n\u{3000}there\n</webui-alert>"), vec![Block::Alert { variant: String::from("info"), text: String::from("Hi\nthere") }]);
+    }
+
+    /// A task's box is clicked only inside `with_tasks`, said by its number in the whole text, those in Web UI's
+    /// elements and in tabs not shown counted; and that task is ticked where it's written, nothing else changed.
+    #[test]
+    fn a_task_clicked_is_ticked_where_it_is_written_in_the_text() {
+        const TEXT: &str = "- [ ] First\n\n<webui-tabs>\n<webui-button slot=\"tabs\">A</webui-button>\n<webui-content slot=\"content\">\n  - [ ] Shown\n</webui-content>\n<webui-button slot=\"tabs\">B</webui-button>\n<webui-content slot=\"content\">\n  - [x] Hidden\n</webui-content>\n</webui-tabs>\n\n`- [ ] code` :rocket:\n\n- [x] Last\n";
+        for clickable in [true, false] {
+            let mut harness = fabric_ui::Harness::new_state(
+                move |ui, seen: &mut Vec<Ticked>| {
+                    let mut draw = || prose_ui(ui, "tasks", TEXT, Reading::WEB);
+                    if clickable {
+                        seen.extend(with_tasks(draw).1);
+                    } else {
+                        draw();
+                    }
+                },
+                Vec::new(),
+            );
+            harness.step();
+            for name in ["First", "Shown", "Last"] {
+                harness.click(fabric_ui::Role::CheckBox, name).step();
+            }
+            let tasks: Vec<usize> = harness.state().iter().map(|t| t.task).collect();
+            assert_eq!(tasks, if clickable { vec![0, 1, 3] } else { vec![] });
+        }
+        assert_eq!(prose_tasks(TEXT, Reading::WEB), vec![false, false, true, true]);
+        assert_eq!(toggle_prose_task(TEXT, 1, Reading::WEB), Some(TEXT.replace("[ ] Shown", "[x] Shown")));
+        assert_eq!(toggle_prose_task(TEXT, 3, Reading::WEB), Some(TEXT.replace("[x] Last", "[ ] Last")));
+        assert_eq!(toggle_prose_task(TEXT, 4, Reading::WEB), None);
     }
 
     #[test]
@@ -1040,5 +1245,30 @@ Inner text
         assert_eq!(blocks.len(), count + 1);
         assert!(matches!(&blocks[count], Block::Tabs { tabs, .. } if tabs.len() == count));
         assert!(scanned <= text.len() * (ELEMENTS.len() + 2), "looked through {scanned} bytes of {}", text.len());
+    }
+
+    /// A long text being written isn't read again for every piece that comes, none of its versions is kept, and all of
+    /// it shows once no more comes.
+    #[test]
+    fn a_long_text_being_written_is_read_a_few_times_not_for_each_piece() {
+        let text = std::rc::Rc::new(RefCell::new("Words of a reply.\n\n".repeat(400)));
+        let drawn = text.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| {
+            markdown_growing_ui(ui, "reply", &drawn.borrow(), Reading::WEB);
+        });
+        h.step();
+        let (read, kept, started) = (MARKDOWN_READ.with(|n| n.get()), PARSED.with(|p| p.borrow().len()), std::time::Instant::now());
+        for n in 0..100 {
+            text.borrow_mut().push_str(&format!("Piece {n}.\n\n"));
+            h.step();
+        }
+        // (However long the frames took)
+        let most = started.elapsed().as_millis() as usize / 100 + 1;
+        let again = MARKDOWN_READ.with(|n| n.get()) - read;
+        assert!(again <= most && again < 100, "{again} of at most {most}");
+        assert_eq!(PARSED.with(|p| p.borrow().len()), kept);
+        std::thread::sleep(READ_AGAIN);
+        h.step();
+        assert!(h.tree().dump().contains("Piece 99."));
     }
 }

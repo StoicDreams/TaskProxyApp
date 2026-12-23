@@ -112,7 +112,7 @@ pub(crate) fn web_address(remote: &str) -> Option<String> {
 
 /// The repo's branch, HEAD's commit and its `origin`'s web address for it, after a push.
 fn pushed_commit(root: &Path, repo: &str) -> Option<(String, String, Option<String>)> {
-    let repo = git2::Repository::open(root.join(repo)).ok()?;
+    let repo = crate::common::open_repo(root.join(repo)).ok()?;
     let head = repo.head().ok()?;
     let branch = head.shorthand().unwrap_or_default().to_string();
     let sha = head.peel_to_commit().ok()?.id().to_string();

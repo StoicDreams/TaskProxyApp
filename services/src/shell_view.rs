@@ -452,6 +452,13 @@ pub fn watch_open_files(app: &AppCtx, screen: u64, files: Vec<String>) {
     crate::services::project_watch::set_open_files(app, screen, files);
 }
 
+/// Where the open project's file or folder at `path` is on this computer, for dragging it into another app. Checked as
+/// Files' commands are: inside the project, never through a link out of it.
+pub fn project_file_path(app: &AppCtx, path: &str) -> Option<PathBuf> {
+    let root = PathBuf::from(open_project_path(app)?);
+    crate::services::explorer::entry_at(&root, path).ok()
+}
+
 /// A file of the open project whole, as bytes, when it's no larger than `most`: for a native screen's preview of an
 /// image. Checked as Files' commands are: a path inside the project, never through a link out of it.
 pub fn project_file_bytes(app: &AppCtx, path: &str, most: u64) -> Result<Vec<u8>, String> {

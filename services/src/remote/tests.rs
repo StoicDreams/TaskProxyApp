@@ -314,3 +314,24 @@ fn a_connection_that_takes_none_of_its_replies_is_ended_once_too_many_wait() {
     let logged = remote.log.lock().unwrap().latest();
     assert_eq!((logged[0].cmd.as_str(), logged[0].ok), ("disconnect", false));
 }
+
+/// A connection that takes nothing it's sent still learns it was closed here, whatever waits for it.
+#[test]
+fn a_connection_closed_while_messages_wait_knows_its_closed() {
+    let remote = Remote::default();
+    let (id, outgoing) = remote.open(caller(Level::View));
+    remote.handle(id, hello(VERSION));
+    assert!(!outgoing.closed());
+    remote.disconnect_browser(fixed::PUBLIC_KEY);
+    assert!(outgoing.closed(), "with the hello's answer still waiting");
+}
+
+#[test]
+fn one_browser_keeps_only_so_many_connections_its_newest() {
+    let remote = Remote::default();
+    let (_other, other) = remote.open(Caller { key: "another".into(), ..caller(Level::View) });
+    let open: Vec<_> = (0..MOST_CONNECTIONS + 2).map(|_| remote.open(caller(Level::View)).1).collect();
+    let ended: Vec<bool> = open.iter().map(Outgoing::closed).collect();
+    assert!(ended[..2].iter().all(|ended| *ended) && ended[2..].iter().all(|ended| !ended), "{ended:?}");
+    assert!(!other.closed(), "another's stay");
+}

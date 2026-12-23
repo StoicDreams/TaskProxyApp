@@ -818,6 +818,8 @@ commands! {
     Desktop get_file_server_base => file_server::get_file_server_base();
     // Opens the desktop's own file manager.
     Desktop explorer_reveal => explorer::explorer_reveal(app.clone(), app.state(), a.get("path")?).await;
+    // The file itself on the desktop's clipboard.
+    Desktop explorer_copy => explorer::explorer_copy(app, app.state(), a.get("path")?).await;
     // Opens a page in the desktop's browser. A remote browser opens links itself.
     Desktop open_url => crate::services::browser::open_url(app, a.get("url")?).await;
     // The desktop's own clipboard.
@@ -870,9 +872,9 @@ commands! {
     Desktop peer_connect => crate::remote::peers::peer_connect(app.clone(), a.get("desktopId")?).await;
     Desktop peer_disconnect => crate::remote::peers::peer_disconnect(app.clone(), a.get("desktopId")?).await;
     Desktop peer_forget => crate::remote::peers::peer_forget(app.clone(), a.get("desktopId")?).await;
-    Desktop peer_allow => crate::remote::peers::peer_allow(app.clone(), a.get("desktopId")?, a.get("on")?).await;
+    Desktop peer_allow => crate::remote::peers::peer_allow(app.clone(), a.get("desktopId")?, a.get("on")?, a.get("code")?).await;
     Desktop peer_sync => crate::remote::peers::peer_sync(app.clone(), a.get("desktopId")?).await;
-    Desktop peer_trust_key => crate::remote::peers::peer_trust_key(app.clone(), a.get("desktopId")?).await;
+    Desktop peer_trust_key => crate::remote::peers::peer_trust_key(app.clone(), a.get("desktopId")?, a.get("code")?).await;
     Desktop peer_matches => crate::remote::peers::peer_matches(app.clone()).await;
     Desktop peer_request => crate::remote::peers::peer_request(
         app, &a.get::<String>("peer")?, &a.get::<String>("cmd")?, a.get::<Option<Value>>("args")?.unwrap_or(Value::Null),

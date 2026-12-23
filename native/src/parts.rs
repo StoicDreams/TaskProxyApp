@@ -486,9 +486,16 @@ impl PartsPage {
         if !part.group.is_empty() {
             ui.small(&part.group);
         }
-        if !part.description.is_empty()
-            && let Some(url) = crate::page_media::markdown_ui(ui, &self.app, &part.description)
-        {
+        let (link, ticked) = crate::webui_md::with_tasks(|| if part.description.is_empty() { None } else { crate::page_media::markdown_ui(ui, &self.app, &part.description) });
+        // (A task ticked in what it says is saved with the parts)
+        if let Some(description) = ticked.and_then(|t| crate::page_media::toggle_task(&part.description, t.task)) {
+            let mut parts = parts.clone();
+            if let Some(part) = parts.parts.iter_mut().find(|p| p.id == part.id) {
+                part.description = description;
+            }
+            self.save(parts);
+        }
+        if let Some(url) = link {
             let (inbox, wake) = (self.inbox.clone(), self.wake.clone());
             crate::layout::open_link(&self.app, &url, move |err| {
                 if let Ok(mut inbox) = inbox.lock() {

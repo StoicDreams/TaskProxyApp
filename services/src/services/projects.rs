@@ -35,8 +35,10 @@ enum SaveAction {
     Conflict,
 }
 
-fn read_list_file<T: DeserializeOwned + Serialize>(path: &Path) -> (DiskFile, Vec<T>) {
-    let content = match fs::read_to_string(path) {
+/// The project's list `file` in `.taskproxy`, only when it's the project's own: read as the project opens, trusted or
+/// not, and a link to a device never ended (2026-12-22).
+fn read_list_file<T: DeserializeOwned + Serialize>(root: &Path, path: &Path) -> (DiskFile, Vec<T>) {
+    let content = match crate::common::read_project_text(root, path) {
         Ok(content) => content,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return (DiskFile::Missing, Vec::new());
@@ -72,7 +74,7 @@ fn save_list_file<T: DeserializeOwned + Serialize>(
     baseline: &mut String,
     memory: &str,
 ) -> Result<(), String> {
-    let (disk, _) = read_list_file::<T>(path);
+    let (disk, _) = read_list_file::<T>(root, path);
     match plan_file_save(baseline, memory, &disk) {
         SaveAction::Skip => {}
         SaveAction::Write => crate::common::write_in_project(root, path, memory.as_bytes())
@@ -103,8 +105,8 @@ fn save_project_files(
         .lock()
         .map_err(|err| format!("File baseline failure: {}", err))?;
     let baseline = baselines.entry(id.to_string()).or_insert_with(|| {
-        let (_, nav_items) = read_list_file::<ProjectNavItem>(&nav_file);
-        let (_, var_items) = read_list_file::<String>(&var_file);
+        let (_, nav_items) = read_list_file::<ProjectNavItem>(root, &nav_file);
+        let (_, var_items) = read_list_file::<String>(root, &var_file);
         FileBaselines {
             navigation: to_json(&nav_items).unwrap_or_else(|_| EMPTY_LIST.to_string()),
             variables: to_json(&var_items).unwrap_or_else(|_| EMPTY_LIST.to_string()),
@@ -123,8 +125,8 @@ fn save_project_files(
 /// Read the shared project files and record them as the new baseline.
 fn load_project_files(baselines: &ProjectFileBaselines, id: &str, root: &Path) -> (Vec<ProjectNavItem>, Vec<String>) {
     let data_root = root.join(".taskproxy");
-    let (_, navigation) = read_list_file::<ProjectNavItem>(&data_root.join(NAVIGATION_FILE));
-    let (_, variables) = read_list_file::<String>(&data_root.join(VARIABLES_FILE));
+    let (_, navigation) = read_list_file::<ProjectNavItem>(root, &data_root.join(NAVIGATION_FILE));
+    let (_, variables) = read_list_file::<String>(root, &data_root.join(VARIABLES_FILE));
     if let Ok(mut baselines) = baselines.0.lock() {
         baselines.insert(
             id.to_string(),
@@ -138,7 +140,8 @@ fn load_project_files(baselines: &ProjectFileBaselines, id: &str, root: &Path) -
 }
 
 fn reload_files_from_disk(baselines: &ProjectFileBaselines, mut data: ProjectData) -> ProjectData {
-    let data_root = PathBuf::from(&data.path).join(".taskproxy");
+    let root = &PathBuf::from(&data.path);
+    let data_root = root.join(".taskproxy");
     let memory_nav = to_json(&data.navigation).unwrap_or_default();
     let memory_vars = to_json(&data.variables).unwrap_or_default();
     let Ok(mut baselines) = baselines.0.lock() else {
@@ -148,14 +151,14 @@ fn reload_files_from_disk(baselines: &ProjectFileBaselines, mut data: ProjectDat
         return data;
     };
     if memory_nav == baseline.navigation {
-        let (disk, items) = read_list_file::<ProjectNavItem>(&data_root.join(NAVIGATION_FILE));
+        let (disk, items) = read_list_file::<ProjectNavItem>(root, &data_root.join(NAVIGATION_FILE));
         if disk != DiskFile::Unparseable {
             baseline.navigation = to_json(&items).unwrap_or_else(|_| EMPTY_LIST.to_string());
             data.navigation = items;
         }
     }
     if memory_vars == baseline.variables {
-        let (disk, items) = read_list_file::<String>(&data_root.join(VARIABLES_FILE));
+        let (disk, items) = read_list_file::<String>(root, &data_root.join(VARIABLES_FILE));
         if disk != DiskFile::Unparseable {
             baseline.variables = to_json(&items).unwrap_or_else(|_| EMPTY_LIST.to_string());
             data.variables = items;

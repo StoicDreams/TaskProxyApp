@@ -626,15 +626,22 @@ fn start_polling(app: &AppCtx, api: MyFiApi, desktop_id: String) {
     }));
 }
 
+/// How many connection requests are answered at once.
+const MOST_ANSWERED_AT_ONCE: usize = 16;
+
 /// Asks for connection requests until Remote Connections is turned off.
 async fn poll(app: AppCtx, api: Arc<MyFiApi>, desktop_id: String) {
+    let answering = Arc::new(tokio::sync::Semaphore::new(MOST_ANSWERED_AT_ONCE));
     loop {
         let reachability = match connections(&api).await {
             Ok(requests) => {
                 for request in requests {
                     // Each is answered on its own, so one that waits for the STUN server doesn't hold up the rest.
+                    // (Past the most at once, the next waits for one to be answered)
+                    let Ok(place) = answering.clone().acquire_owned().await else { return };
                     let (app, api, desktop_id) = (app.clone(), api.clone(), desktop_id.clone());
                     crate::app::spawn(async move {
+                        let _place = place;
                         answer_request(&app, &api, &desktop_id, request).await;
                     });
                 }

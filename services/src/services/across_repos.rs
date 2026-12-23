@@ -14,7 +14,6 @@ use crate::prelude::*;
 use crate::services::commit_queue::{self, CommitQueue, JobScript};
 use crate::services::git_controller::{self, credentials_for, other_project_values};
 use crate::services::runs::{self, RunRequest};
-use git2::Repository;
 use std::collections::HashSet;
 
 /// The event sent with each project's result as a batch goes: `{batch, path, ok, text}`.
@@ -330,7 +329,7 @@ pub(crate) async fn repos_branches(app: AppCtx, projects: Vec<String>) -> Result
     crate::app::spawn_blocking(move || {
         let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         for target in &targets {
-            let Some(repo) = target.repo_path().ok().and_then(|p| Repository::open(p).ok()) else { continue };
+            let Some(repo) = target.repo_path().ok().and_then(|p| crate::common::open_repo(p).ok()) else { continue };
             let mut names: HashSet<String> = HashSet::new();
             for (branch, kind) in repo.branches(None).into_iter().flatten().flatten() {
                 let Some(name) = branch.name().ok().map(String::from) else { continue };
@@ -358,7 +357,7 @@ pub(crate) async fn repos_branches(app: AppCtx, projects: Vec<String>) -> Result
 fn status_of(target: &Target) -> Option<RepoStatus> {
     let repo = target.repo().ok()?;
     let counted = git_controller::repo_git_status(&target.root, &repo, &target.ignored)?;
-    let branch = Repository::open(target.repo_path().ok()?)
+    let branch = crate::common::open_repo(target.repo_path().ok()?)
         .ok()?
         .head()
         .ok()
@@ -465,7 +464,7 @@ pub(crate) async fn repos_branch(
     across(&app, &batch, &projects, |target, _| {
         let branch = branch.clone();
         blocking(move || {
-            let repository = Repository::open(target.repo_path()?).map_err(|e| e.to_string())?;
+            let repository = crate::common::open_repo(target.repo_path()?).map_err(|e| e.to_string())?;
             git_controller::branch_in(&repository, &branch)
         })
     })
@@ -721,6 +720,7 @@ pub(crate) fn repos_cancel(app: AppCtx, batch: String) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use git2::Repository;
     use crate::app::tests::test_app;
 
     /// An app made with every service's state (`with_app_states`) can run a batch: its batches are one of them (an app

@@ -1528,7 +1528,8 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Turn On", 900)
     }, |r| {
         r.scroll_into_view(Role::Button, "Connect to Studio PC")?;
-        r.click(Role::Switch, "Allow Studio PC to connect to this computer", 1200)?;
+        r.click(Role::Switch, "Allow Studio PC to connect to this computer", 1800)?;
+        r.click(Role::Button, "Allow", 1200)?;
         r.click(Role::Button, "Connect to Studio PC", 1500)?;
         r.click(Role::Button, "Open Studio PC's screen", 2500)?;
         r.move_to(Role::Image, "Studio PC's screen")?;

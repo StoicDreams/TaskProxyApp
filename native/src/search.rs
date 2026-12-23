@@ -229,7 +229,7 @@ impl SearchPanel {
         }
         let ask = json!({
             "text": self.text, "scopes": scopes, "caseSensitive": choices.case_sensitive, "wholeWord": choices.whole_word, "regex": choices.regex,
-            "include": choices.include, "exclude": choices.exclude, "page": here.page, "file": here.file,
+            "include": choices.include, "exclude": choices.exclude, "page": here.page, "file": here.file, "asker": "window",
         });
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         crate::ui::spawn_command(app.turns(), false, async move {
@@ -433,21 +433,26 @@ impl SearchPanel {
                         content.wrapped_label(err);
                     }
                     Some(Ok(found)) => {
-                        let groups = found["groups"].as_array().cloned().unwrap_or_default();
+                        let groups = found["groups"].as_array().map(Vec::as_slice).unwrap_or_default();
                         let count: usize = groups.iter().map(|g| g["matches"].as_array().map_or(0, Vec::len)).sum();
                         content.weak(&format!("{count} {} in {} {}{}", if count == 1 { "match" } else { "matches" }, groups.len(), if groups.len() == 1 { "place" } else { "places" }, if found["truncated"] == true { ", stopped at the most it shows" } else { "" }));
                         let left = content.available_height();
                         let mut index = 0;
                         let selected = self.selected;
+                        let case_sensitive = self.choices().case_sensitive;
                         content.scroll_area("search-results", left, |ui| {
-                            for g in &groups {
-                                let matches = g["matches"].as_array().cloned().unwrap_or_default();
+                            for g in groups {
+                                let matches = g["matches"].as_array().map(Vec::as_slice).unwrap_or_default();
                                 crate::terminals::bold_label(ui, &format!("{} ({})", g["label"].as_str().unwrap_or_default(), matches.len()));
-                                for m in &matches {
-                                    let text = format!("{}  {}{}{}", m["line"].as_u64().unwrap_or(0) + 1, m["before"].as_str().unwrap_or_default().trim_start(), m["text"].as_str().unwrap_or_default(), m["after"].as_str().unwrap_or_default().trim_end());
-                                    let r = ui.push_id(("result", index), |ui| ui.selectable(index == selected, &text));
+                                for m in matches {
+                                    // (Only those near what's in view are drawn)
+                                    let text = || format!("{}  {}{}{}", m["line"].as_u64().unwrap_or(0) + 1, m["before"].as_str().unwrap_or_default().trim_start(), m["text"].as_str().unwrap_or_default(), m["after"].as_str().unwrap_or_default().trim_end());
+                                    let Some(r) = ui.near_view(("result", index), None, index == selected, |ui| ui.selectable(index == selected, &text())) else {
+                                        index += 1;
+                                        continue;
+                                    };
                                     if r.clicked() {
-                                        go = go_of(g, m, self.choices().case_sensitive);
+                                        go = go_of(g, m, case_sensitive);
                                         self.selected = index;
                                     }
                                     if index == selected && r.rect.is_positive() {

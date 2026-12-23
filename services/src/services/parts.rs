@@ -108,7 +108,7 @@ pub fn commits_touching(root: &Path, code: &[String], limit: usize) -> Result<Ve
         while !look.exists() && look != root {
             look = look.parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
         }
-        let Ok(repo) = git2::Repository::discover(&look) else { continue };
+        let Ok(repo) = crate::common::find_repo(&look) else { continue };
         let Some(workdir) = repo.workdir().map(Path::to_path_buf) else { continue };
         let Ok(within) = root.join(&path).strip_prefix(&workdir).map(|p| p.to_string_lossy().replace('\\', "/")) else { continue };
         match by_repo.iter_mut().find(|(w, _)| *w == workdir) {
@@ -118,7 +118,7 @@ pub fn commits_touching(root: &Path, code: &[String], limit: usize) -> Result<Ve
     }
     let mut found: Vec<(i64, Value)> = Vec::new();
     for (workdir, paths) in by_repo {
-        let repo = git2::Repository::open(&workdir).map_err(|e| e.to_string())?;
+        let repo = crate::common::open_repo(&workdir).map_err(|e| e.to_string())?;
         let repo_name = workdir.strip_prefix(root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         for (time, commit) in repo_commits(&repo, &paths, limit)? {
             let mut commit = commit;

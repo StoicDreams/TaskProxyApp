@@ -132,6 +132,26 @@ pub fn every_part(parts: &[Part]) -> Vec<&Part> {
     out
 }
 
+/// The markdown `parts` draws, in order: its prose, and what `web:` blocks say above their websites.
+fn markdown_in(parts: &[Part]) -> Vec<&str> {
+    every_part(parts)
+        .into_iter()
+        .filter_map(|part| match part {
+            Part::Prose(prose) => Some(prose.as_str()),
+            Part::Code { language, code, .. } if language == WEB_BLOCK => Some(code.trim()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `segment` with its task number `task` (in the order its parts are written, those in tabs not shown counted) ticked
+/// or unticked, its `{PLACEHOLDERS}` read as `values` fill them. None when the task isn't in the segment's own text (a
+/// variable's value holds it).
+fn toggle_task(segment: &str, task: usize, values: &taskproxy::services::variable_names::Scopes) -> Option<String> {
+    let read = |segment: &str| markdown_in(&parts(segment)).into_iter().flat_map(|text| crate::webui_md::prose_tasks(&fill(text, values), crate::webui_md::Reading::WEB)).collect();
+    fabric_ui::widgets::toggle_task_read(segment, task, read)
+}
+
 /// How many code blocks, and tab sets, `parts` holds, those in tabs and components included.
 pub fn counts(parts: &[Part]) -> (usize, usize) {
     let all = every_part(parts);
@@ -792,6 +812,12 @@ pub struct Pages {
     /// The segment whose parts are being drawn in the page's own view (None in a segment's editor's preview, where a
     /// block isn't converted).
     shown_segment: Option<usize>,
+    /// The task whose box was clicked in the parts being drawn: the text it's in, by where that is, and its number
+    /// there (`markdown_in`).
+    ticked: Option<(usize, usize)>,
+    /// The page as last ticked, while the save that sent it is on its way: ticked again meanwhile, it's saved again,
+    /// and nothing says it has unsaved changes.
+    ticking: Option<Page>,
 }
 
 impl Drop for Pages {
@@ -907,6 +933,8 @@ impl Pages {
             keys: true,
             converting: None,
             shown_segment: None,
+            ticked: None,
+            ticking: None,
         }
     }
 
@@ -1176,6 +1204,11 @@ impl Pages {
         self.loaded.as_ref().is_some_and(|l| l.now != l.saved)
     }
 
+    /// Whether all that differs from the page's file is what was just ticked, its save on its way.
+    fn saving_tick(&self) -> bool {
+        self.ticking.is_some() && self.ticking.as_ref() == self.loaded.as_ref().map(|l| &l.now)
+    }
+
     /// Every page's unsaved changes kept with the project: as last sent, while that's on its way (another page in
     /// another pane may have sent its own a moment ago, which this one's mustn't undo).
     fn drafts(&self) -> Value {
@@ -1275,6 +1308,14 @@ impl Pages {
                 let Some(l) = self.loaded.as_mut() else { return };
                 l.saved = page_format::parse(&text);
                 l.base = text;
+                // (Saved by ticking a task: nothing said, and editors open with nothing changed in them stay open)
+                let ticked = self.ticking.as_ref() == Some(&l.now);
+                if ticked && l.now != *from {
+                    // (Another ticked meanwhile: its save is on its way)
+                    l.segment_saved = l.saved.segments.clone();
+                    return;
+                }
+                self.ticking = None;
                 if l.now != *from {
                     // Changed here while it was saving: those changes are kept, unsaved, on the file as it is now
                     // (2026-12-10: the page was put back to what was sent, so what was typed meanwhile was lost)
@@ -1286,8 +1327,10 @@ impl Pages {
                 l.now = l.saved.clone();
                 l.segment_saved = l.now.segments.clone();
                 self.forget_draft();
-                self.editing.clear();
-                self.note = Some((String::from("Page saved."), "success"));
+                if !ticked {
+                    self.editing.clear();
+                    self.note = Some((String::from("Page saved."), "success"));
+                }
                 // Save and Leave: saved, so on to where it was going
                 if let Some(leave) = self.leave.take_if(|l| l.saving) {
                     self.follow = Some(leave.to);
@@ -1300,6 +1343,10 @@ impl Pages {
                     crate::save_conflict::Answered::Failed(err) => err,
                     crate::save_conflict::Answered::Saved(_) => return,
                 };
+                // (What was ticked is a change not saved, kept as any other)
+                if self.ticking.take().is_some() {
+                    self.keep_draft();
+                }
                 match self.leave.as_mut().filter(|l| l.saving) {
                     Some(leave) => {
                         leave.saving = false;
@@ -1991,7 +2038,7 @@ impl Pages {
         if crate::ai::is_on(&self.app, "pages") && self.ai.models.is_none() {
             self.load_ai_models();
         }
-        if self.changed() {
+        if self.changed() && !self.saving_tick() {
             crate::widgets::alert(ui, UNSAVED_NOTE, "warning", false);
         }
         if let Some((note, variant)) = self.note.clone()
@@ -2057,7 +2104,7 @@ impl Pages {
     /// One of the page's bars, as the web page's: Add (at the start of the page from the top bar, at its end from
     /// the bottom one), the top bar's tools, then at the right Revert (while there are changes) and Save.
     fn page_bar_ui(&mut self, ui: &mut Ui, top: bool) {
-        let changed = self.changed();
+        let changed = self.changed() && !self.saving_tick();
         let save = crate::widgets::Action::new("Save", "primary").enabled(changed);
         let actions = if changed { vec![crate::widgets::Action::new("Revert", "warning"), save] } else { vec![save] };
         let (_, pressed) = crate::widgets::action_row(
@@ -2431,12 +2478,19 @@ impl Pages {
                 let rows = text.lines().count().clamp(6, 30);
                 let page_key = format!("page:{}#{at}", self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default());
                 let app = self.app.clone();
+                let mut ticked = None;
                 let edit = crate::layout::markdown_editor_with(ui, &app, ("segment", at), &mut text, crate::layout::MarkdownEditor::new("Segment content", rows), |ui, shown| {
                     let found = self.parts(shown);
                     let (mut index, mut tab_sets) = (self.code_starts.get(at).copied().unwrap_or_default(), 0);
                     ui.segment(12.0, |ui| self.parts_ui(ui, &found, &page_key, &mut index, &mut tab_sets));
+                    ticked = self.ticked_in(&found);
                 });
                 edited |= edit.changed;
+                // (A task ticked in the preview is ticked in the markdown being edited)
+                if let Some(toggled) = ticked.and_then(|task| self.toggled(&text, task)) {
+                    text = toggled;
+                    edited = true;
+                }
                 if let Some(r) = edit.field {
                     self.field_ids.insert(at, r.id);
                     ui.tooltip(&r, "Paste a picture, or drop pictures and videos here, to put them into the page");
@@ -2496,18 +2550,71 @@ impl Pages {
         self.shown_segment = Some(at);
         ui.segment(12.0, |ui| self.parts_ui(ui, &found, &page_key, &mut index, &mut tab_sets));
         self.shown_segment = None;
+        if let Some(task) = self.ticked_in(&found) {
+            self.tick(at, task);
+        }
+    }
+
+    /// Prose of the page drawn as `filled` has it: a link clicked in it followed, and a task's box clicked noted
+    /// (`ticked`) by the text it's written in, `prose`.
+    fn prose_ui(&mut self, ui: &mut Ui, key: &str, prose: &str, filled: &str) {
+        let (link, ticked) = crate::webui_md::with_tasks(|| crate::webui_md::prose_ui(ui, key, filled, crate::webui_md::Reading::WEB));
+        if let Some(ticked) = ticked {
+            self.ticked = Some((prose.as_ptr() as usize, ticked.task));
+        }
+        if let Some(url) = link {
+            self.link(&url);
+        }
+    }
+
+    /// The number, among the tasks of the segment `found` was read from, of the task clicked while it was drawn.
+    fn ticked_in(&mut self, found: &[Part]) -> Option<usize> {
+        let (at, task) = self.ticked.take()?;
+        let mut before = 0;
+        for text in markdown_in(found) {
+            if text.as_ptr() as usize == at {
+                return Some(before + task);
+            }
+            before += crate::webui_md::prose_tasks(&self.filled(text), crate::webui_md::Reading::WEB).len();
+        }
+        None
+    }
+
+    /// `segment` with its task number `task` ticked or unticked, or why it can't be, said.
+    fn toggled(&mut self, segment: &str, task: usize) -> Option<String> {
+        let (page, project, global) = &self.values_now;
+        let toggled = toggle_task(segment, task, &taskproxy::services::variable_names::Scopes { page, project, global });
+        if toggled.is_none() {
+            self.note = Some((String::from("This box can't be changed here: a variable's value holds it, not the page."), "info"));
+        }
+        toggled
+    }
+
+    /// Ticks (or unticks) task number `task` of the segment `at`, and saves the page: with other changes not saved
+    /// yet, it's one more of them, saved with Save.
+    fn tick(&mut self, at: usize, task: usize) {
+        let Some(segment) = self.loaded.as_ref().and_then(|l| l.now.segments.get(at).cloned()) else { return };
+        let Some(toggled) = self.toggled(&segment, task) else { return };
+        let Some(l) = self.loaded.as_mut() else { return };
+        let saved = l.now == l.saved || self.ticking.as_ref() == Some(&l.now);
+        l.now.segments[at] = toggled;
+        if saved {
+            self.ticking = Some(l.now.clone());
+            self.save();
+        } else {
+            self.changed_now();
+        }
     }
 
     /// A segment's parts drawn in order, `index` numbering its code blocks and `tab_sets` its tabs.
     fn parts_ui(&mut self, ui: &mut Ui, found: &[Part], page_key: &str, index: &mut usize, tab_sets: &mut usize) {
-        for part in found.iter() {
+        for (nth, part) in found.iter().enumerate() {
             match part {
                 // (With Web UI's elements it holds drawn, as Files' Preview draws a page file: one renderer)
                 Part::Prose(prose) => {
                     let filled = self.filled(prose);
-                    if let Some(url) = crate::webui_md::prose_ui(ui, page_key, &filled, crate::webui_md::Reading::WEB) {
-                        self.link(&url);
-                    }
+                    // (Ids of its own, the same whatever shows above it)
+                    ui.push_id(("prose", nth), |ui| self.prose_ui(ui, page_key, prose, &filled));
                 }
                 Part::Code { language, code, before, title } => {
                     *index += 1;
@@ -2573,13 +2680,13 @@ impl Pages {
                 let w = ui.available_width();
                 ui.vertical_sized(w, |ui| {
                     self.tab_not_kept_ui(ui, key);
-                    self.parts_ui(ui, &tabs[shown].parts, key, &mut at, &mut sets);
+                    ui.push_id(("tab", shown), |ui| self.parts_ui(ui, &tabs[shown].parts, key, &mut at, &mut sets));
                 });
             });
         } else {
             ui.tabs(&mut chosen, &names);
             self.tab_not_kept_ui(ui, key);
-            self.parts_ui(ui, &tabs[shown].parts, key, &mut at, &mut sets);
+            ui.push_id(("tab", shown), |ui| self.parts_ui(ui, &tabs[shown].parts, key, &mut at, &mut sets));
         }
         *index += count(tabs, true);
         *tab_sets += count(tabs, false);
@@ -2630,9 +2737,7 @@ impl Pages {
         let text = text.trim();
         if !text.is_empty() {
             let filled = self.filled(text);
-            if let Some(link) = crate::webui_md::prose_ui(ui, &format!("{page}#{index}#web"), &filled, crate::webui_md::Reading::WEB) {
-                self.link(&link);
-            }
+            self.prose_ui(ui, &format!("{page}#{index}#web"), text, &filled);
         }
         if !self.media.web_allowed() {
             ui.weak(url);
@@ -4957,6 +5062,53 @@ mod tests {
 
     fn pages_now(pages: &Pages) -> Page {
         pages.loaded.as_ref().map(|l| l.now.clone()).unwrap_or_default()
+    }
+
+    /// A task's box in a page is ticked by a click, in the page's markdown and its file at once: in tabs and around
+    /// code that looks like one, two in a row, with an editor left open and nothing said. With other changes not
+    /// saved yet, it's one more of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_clicked_in_a_page_is_ticked_in_its_file() {
+        const LIST: &str = "- [ ] First {NAME}\n- [x] Second\n\n```sh\n- [ ] code\n```\n\n<!-- tabs -->\n<!-- tab: A -->\n- [ ] In A\n<!-- tab: B -->\n- [ ] In B\n<!-- /tabs -->\n\n- [ ] Last";
+        let (_dir, root, _app, pages, mut harness) = page_in_project(&["Other", LIST], &["Other", LIST]).await;
+        let file = root.join(".taskproxy/pages/p.md");
+        pages.borrow_mut().editing.insert(0);
+        harness.steps(2);
+        harness.click(Role::CheckBox, "Last").step();
+        harness.click(Role::CheckBox, "Second").step();
+        assert!(harness.query(Role::Label, UNSAVED_NOTE).is_none(), "{}", harness.tree().dump());
+        let ticked = LIST.replace("[ ] Last", "[x] Last").replace("[x] Second", "[ ] Second");
+        assert_eq!(segments(&pages), vec!["Other", ticked.as_str()]);
+        until(&mut harness, || !pages.borrow().changed()).await;
+        assert_eq!(page_format::parse(&std::fs::read_to_string(&file).unwrap()).segments, ["Other", ticked.as_str()]);
+        assert!(pages.borrow().note.is_none() && pages.borrow().editing.contains(&0));
+        assert_eq!(pages.borrow().loaded.as_ref().unwrap().segment_saved[1], ticked, "its Revert goes back to it");
+        // With a change not saved yet: another of them
+        pages.borrow_mut().loaded.as_mut().unwrap().now.segments[0] = String::from("Other, edited");
+        harness.step();
+        harness.click(Role::CheckBox, "In A").steps(2);
+        let more = ticked.replace("[ ] In A", "[x] In A");
+        assert_eq!(segments(&pages), vec!["Other, edited", more.as_str()]);
+        assert!(pages.borrow().changed() && !pages.borrow().saves.saving());
+        harness.get(Role::Label, UNSAVED_NOTE);
+    }
+
+    /// A tick that can't be saved (the page's file changed since it was read) stays as a change not saved, said; and a
+    /// task only a variable's value holds can't be ticked in the page.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_that_cant_be_saved_is_said_and_kept() {
+        let (_dir, root, _app, pages, mut harness) = page_in_project(&["- [ ] One"], &["- [ ] One"]).await;
+        let file = root.join(".taskproxy/pages/p.md");
+        std::fs::write(&file, "Theirs\n").unwrap();
+        pages.borrow_mut().tick(0, 0);
+        until(&mut harness, || pages.borrow().saves.conflict.is_some()).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Theirs\n");
+        assert_eq!(segments(&pages), vec!["- [x] One"]);
+        assert!(pages.borrow().changed() && !pages.borrow().saving_tick());
+        let values = HashMap::from([(String::from("LIST"), json!("- [ ] a"))]);
+        let scopes = taskproxy::services::variable_names::Scopes { page: &Map::new(), project: &values, global: &HashMap::new() };
+        assert_eq!(toggle_task("{LIST}\n\n- [ ] b", 0, &scopes), None);
+        assert_eq!(toggle_task("{LIST}\n\n- [ ] b", 1, &scopes).as_deref(), Some("{LIST}\n\n- [x] b"));
     }
 
     /// What's typed while a save is on its way is kept, unsaved, once the save lands; with nothing typed meanwhile

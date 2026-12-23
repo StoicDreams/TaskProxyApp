@@ -84,7 +84,7 @@ else {
 
 if (-not $NoSign) {
     if (-not $env:UPDATE_SIGNING_KEY) { throw 'UPDATE_SIGNING_KEY is needed to sign the updates (or pass -NoSign).' }
-    cargo run --quiet --release --manifest-path (Join-Path $root 'tools/sign-update/Cargo.toml') -- @updates
+    cargo run --quiet --release --manifest-path (Join-Path $root 'tools/sign-update/Cargo.toml') -- --version $Version @updates
     if ($LASTEXITCODE) { throw "Signing the updates failed with exit code $LASTEXITCODE." }
 }
 Write-Host "Collected the bundles into $Out." -ForegroundColor Green

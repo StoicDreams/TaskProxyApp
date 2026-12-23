@@ -536,7 +536,7 @@ pub(crate) async fn check_commit(app: &AppCtx, project_path: &str, repo: &str, f
     let git_path = if repo.is_empty() { root.clone() } else { root.join(safe_relative_path(repo)?) };
     let (repo, files) = (repo.to_string(), files.to_vec());
     crate::app::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| format!("The commit couldn't be checked for secrets: {e}"))?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| format!("The commit couldn't be checked for secrets: {e}"))?;
         let settings = read_settings(&root);
         Ok(about_to_commit(&repository, &git_path, &repo, &files, &known, &settings).into_iter().map(|f| f.finding).collect())
     })
@@ -820,7 +820,7 @@ pub(crate) async fn secrets_not_secret(app: AppCtx, repo: String, file: String, 
 fn mark_not_secret(root: &Path, file: &str, hash: &str, what: &str, marked: &str) -> Result<(), String> {
     let target = root.join(".taskproxy").join(SETTINGS_FILE);
     let unreadable = |why: &dyn std::fmt::Display| format!(".taskproxy/{SETTINGS_FILE} can't be read ({why}), so nothing was marked. Fix or remove that file first.");
-    let mut settings: CheckSettings = match std::fs::read_to_string(&target) {
+    let mut settings: CheckSettings = match crate::common::read_project_text(root, &target) {
         Ok(text) if text.trim().is_empty() => CheckSettings::default(),
         Ok(text) => serde_json::from_str(&text).map_err(|e| unreadable(&e))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => CheckSettings::default(),
@@ -952,7 +952,7 @@ pub(crate) async fn secrets_history(app: AppCtx, repo: String) -> Result<Vec<Fin
     let git_path = git_controller::repo_path_of(&app, &repo)?;
     let known = known_for(&app, &project).await;
     crate::app::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         let settings = read_settings(Path::new(&project));
         Ok(history(&repository, &repo, &known, &settings)?.into_iter().map(|f| f.finding).collect())
     })
@@ -1157,7 +1157,7 @@ pub(crate) async fn secrets_remove_from_history(app: AppCtx, repo: String, hashe
     let held = crate::services::git_maintenance::hold(&git_path)?;
     let changed = crate::app::spawn_blocking(move || {
         let _held = held;
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         let found = history(&repository, &repo, &known, &CheckSettings::default())?;
         let values = takes_of(found.into_iter().filter(|f| hashes.contains(&f.finding.hash)).collect());
         if values.is_empty() {

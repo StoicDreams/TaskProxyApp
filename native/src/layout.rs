@@ -648,12 +648,18 @@ pub struct MarkdownEdit {
 
 /// Markdown typed beside its live preview, drawn as `webui_md::markdown_ui` draws markdown.
 pub fn markdown_editor(ui: &mut Ui, app: &AppCtx, id: impl std::hash::Hash, text: &mut String, options: MarkdownEditor) -> MarkdownEdit {
-    let mut link = None;
+    let (mut link, mut ticked) = (None, None);
     let media = options.files.is_some();
     let mut edit = markdown_editor_with(ui, app, id, text, options, |ui, text| {
-        link = if media { crate::page_media::markdown_ui(ui, app, text) } else { crate::webui_md::markdown_ui(ui, text) };
+        (link, ticked) = crate::webui_md::with_tasks(|| if media { crate::page_media::markdown_ui(ui, app, text) } else { crate::webui_md::markdown_ui(ui, text) });
     });
     edit.link = link;
+    // (A task ticked in the preview is ticked in the markdown)
+    let toggled = ticked.and_then(|t| if media { crate::page_media::toggle_task(text, t.task) } else { crate::webui_md::toggle_markdown_task(text, t.task) });
+    if let Some(toggled) = toggled {
+        *text = toggled;
+        edit.changed = true;
+    }
     edit
 }
 
@@ -1084,6 +1090,28 @@ mod tests {
         h.step();
         h.get_label("The view chosen couldn't be kept: The disk is full.");
         assert_eq!(VIEW_FAILED.take(&other), vec![String::from("Another app's.")]);
+    }
+
+    /// A task ticked in an editor's preview is ticked in the markdown beside it, around pictures too, and says it
+    /// changed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_ticked_in_a_preview_is_ticked_in_the_markdown() {
+        const TEXT: &str = "- [ ] One\n\n![A](.taskproxy/files/a.png)\n\n- [x] Two";
+        for files in [false, true] {
+            let (app, _dir) = app();
+            forget_markdown_view();
+            let mut h = Harness::new_state(
+                move |ui, (text, changed): &mut (String, usize)| {
+                    let options = MarkdownEditor::new("Notes", 12);
+                    let options = if files { options.files("task-1") } else { options };
+                    *changed += usize::from(markdown_editor(ui, &app, "ticked", text, options).changed);
+                },
+                (String::from(TEXT), 0),
+            );
+            h.set_size(vec2(1000.0, 600.0)).steps(2);
+            h.click(Role::CheckBox, "Two").steps(2);
+            assert_eq!(h.state(), &(TEXT.replace("[x]", "[ ]"), 1), "with files: {files}");
+        }
     }
 
     /// Narrower than both need, the markdown shows first, its strip showing the preview.

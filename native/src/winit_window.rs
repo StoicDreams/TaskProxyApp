@@ -308,6 +308,12 @@ impl App {
         // pasted nothing on Windows and macOS)
         let focused = main.ctx.focused();
         main.input.apply_output(&main.window, &out, focused);
+        // Files dragged past the window's edge go on as the system's drag, the button's release with them
+        if !out.files_dragged_out.is_empty() {
+            fabric_ui::winit_drag::drag_files(&main.window, &out.files_dragged_out);
+            main.input.let_go();
+            main.window.request_redraw();
+        }
         for ask in clipboard_asks(&out, main.input.wants_paste(&out)) {
             let (app, ui) = (self.app.clone(), self.ui.clone());
             taskproxy::app::spawn(async move {

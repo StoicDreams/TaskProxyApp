@@ -500,6 +500,11 @@ impl DatabasesPage {
                         };
                         ui.horizontal_wrapped(|ui| {
                             crate::widgets::row_label(ui, "Encryption");
+                            // (Only a local database may do without it)
+                            if !taskproxy::services::databases::on_local_network(&place.host) {
+                                ui.label("Always on, except for localhost or a local address");
+                                return;
+                            }
                             if ui.segmented(&mut tls, &["When offered", "Required", "Off"]).changed() {
                                 place.tls = [String::from("prefer"), String::from("require"), String::from("disable")][tls].clone();
                             }
@@ -688,6 +693,38 @@ mod tests {
         until(&mut h, "saved anyway", &|_, p| p.editing.is_none());
         let saved: Databases = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(saved.connections.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Orders", "Shop"]);
+    }
+
+    /// Encryption is a choice only for a database on this computer or a local address: any other's is always on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn encryption_can_be_turned_off_only_for_a_local_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(DatabasesPage::new(app, Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| ui.scroll_area("page", f32::INFINITY, |ui| drawn.borrow_mut().ui(ui)));
+        h.set_size(vec2(1100.0, 1200.0)).step();
+        let started = Instant::now();
+        while h.query(Role::Button, "New Connection").is_none() {
+            assert!(started.elapsed() < Duration::from_secs(60), "read: {}", h.tree().dump());
+            crate::ui::settle(&mut h);
+        }
+        h.click(Role::Button, "New Connection").step();
+        h.pass_time(1.0).steps(2);
+        for (host, choice) in [("db.example.com", false), ("192.168.1.20", true), ("localhost", true)] {
+            let mut page = page.borrow_mut();
+            let connection = &mut page.editing.as_mut().unwrap().connection;
+            connection.kind = String::from("postgres");
+            connection.environments.values_mut().for_each(|place| place.host = String::from(host));
+            drop(page);
+            h.steps(2);
+            assert_eq!(h.tree().dump().contains("When offered"), choice, "{host}");
+            assert_eq!(h.tree().dump().contains("Always on, except for"), !choice, "{host}");
+        }
     }
 
     /// A connection is made from choices (its kind, a SQLite file of the project's, a password variable), saved to

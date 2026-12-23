@@ -719,7 +719,12 @@ struct Live {
     /// Run on Save: the folder watched (its path key), and the files saved there not yet run for.
     watching: Option<(String, Box<dyn crate::os::FileWatch>)>,
     saved: Vec<String>,
+    /// The folder that couldn't be watched, and when that was tried: tried again only after a while.
+    unwatched: Option<(String, std::time::Instant)>,
 }
+
+/// How long until a folder that couldn't be watched is tried again.
+const WATCH_AGAIN: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The Tests tool's state: what's kept, and what's going.
 #[derive(Default)]
@@ -795,7 +800,7 @@ fn changed(app: &AppCtx, root: &Path) {
 /// The project's files now, for telling a flaky test: HEAD and a hash of every change since it (untracked files
 /// included). Empty when it isn't a git repository.
 pub fn tree_state(root: &Path) -> String {
-    let Ok(repo) = git2::Repository::open(root) else { return String::new() };
+    let Ok(repo) = crate::common::open_repo(root) else { return String::new() };
     let head = repo.head().ok().and_then(|h| h.target()).map(|o| o.to_string()).unwrap_or_default();
     let tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
     let mut options = git2::DiffOptions::new();
@@ -814,7 +819,7 @@ pub fn tree_state(root: &Path) -> String {
 
 /// The files changed since the last commit in the project at `root` (staged, not staged, and new), from its root.
 pub fn changed_files(root: &Path) -> Vec<String> {
-    let Ok(repo) = git2::Repository::open(root) else { return Vec::new() };
+    let Ok(repo) = crate::common::open_repo(root) else { return Vec::new() };
     let mut options = git2::StatusOptions::new();
     options.include_untracked(true).recurse_untracked_dirs(true).include_ignored(false);
     let Ok(statuses) = repo.statuses(Some(&mut options)) else { return Vec::new() };
@@ -1481,18 +1486,27 @@ pub async fn look(app: &AppCtx) {
     let Ok(root) = open_root(app) else { return };
     let on = crate::shell_view::project_value(app, ON_SAVE_KEY).is_some_and(|(_, v)| v == true);
     let key = path_key(&root.to_string_lossy());
-    let os = crate::os::of(app);
-    let saved = {
+    let unwatched = {
         let Ok(mut live) = live(app) else { return };
         if !on {
             live.watching = None;
+            live.unwatched = None;
             live.saved.clear();
             return;
         }
-        if live.watching.as_ref().is_none_or(|(k, _)| *k != key) {
-            live.saved.clear();
-            live.watching = os.watch_files(&root).map(|w| (key.clone(), w));
-        }
+        live.watching.as_ref().is_none_or(|(k, _)| *k != key) && live.unwatched.as_ref().is_none_or(|(k, when)| *k != key || when.elapsed() >= WATCH_AGAIN)
+    };
+    // (Watched from a thread that may wait, with nothing held: the system is told of every folder of the project)
+    if unwatched {
+        let (os, folder) = (crate::os::of(app), root.clone());
+        let watch = crate::app::spawn_blocking(move || os.watch_files(&folder)).await.ok().flatten();
+        let Ok(mut live) = live(app) else { return };
+        live.saved.clear();
+        live.unwatched = watch.is_none().then(|| (key.clone(), std::time::Instant::now()));
+        live.watching = watch.map(|w| (key.clone(), w));
+    }
+    let saved = {
+        let Ok(mut live) = live(app) else { return };
         if let Some((_, watch)) = live.watching.as_mut()
             && let crate::os::FileChanges::Paths(paths) = watch.take()
             && !paths.is_empty()

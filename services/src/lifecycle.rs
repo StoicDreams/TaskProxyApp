@@ -2,6 +2,22 @@
 
 use crate::prelude::*;
 
+/// Ends the process now, once all that matters is saved. Not through the C library's `exit`: it unloads the graphics
+/// libraries while the app's other threads still run, which corrupted memory and ended the app as a crash (2026-12-22).
+/// The system lets go of all it held.
+pub fn end_process(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    // SAFETY: only ends the process
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 /// Starts the backend's own work, once the app context is made.
 pub fn start(app: &AppCtx) {
     // Where installed language packs are kept, for the editor's language servers.
@@ -121,6 +137,29 @@ pub fn shutdown(app: &AppCtx) {
 mod tests {
     use super::*;
     use crate::appdata::tests::lands_after_an_older_save;
+
+    /// Ending the process runs nothing the libraries left to run at its exit, and gives its code. (Run in a process of
+    /// its own by the test after it, as it ends the one it's in.)
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "ends the process it runs in: run by ending_the_app_runs_none_of_the_libraries_exit_work"]
+    fn ends_this_process() {
+        extern "C" fn at_exit() {
+            // SAFETY: only ends the process, with a code of its own
+            unsafe { libc::_exit(3) }
+        }
+        // SAFETY: a function that takes and gives nothing, there for as long as the process
+        assert_eq!(unsafe { libc::atexit(at_exit) }, 0);
+        end_process(7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_the_app_runs_none_of_the_libraries_exit_work() {
+        let this = std::env::current_exe().unwrap();
+        let ended = std::process::Command::new(this).args(["lifecycle::tests::ends_this_process", "--exact", "--ignored"]).output().unwrap();
+        assert_eq!(ended.status.code(), Some(7), "{}", String::from_utf8_lossy(&ended.stdout));
+    }
 
     fn set_region(app: &AppCtx, region: &str) -> TaskProxyData {
         let mut data = app.state::<SharedAppData>().lock().unwrap();

@@ -63,7 +63,7 @@ fn last_changes(repo: &git2::Repository, paths: &BTreeSet<String>) -> BTreeMap<S
 /// The project's pages naming files changed since the page did: `[{id, title, changed: [{path, at}]}]` (`at` in
 /// seconds since 1970).
 pub fn stale_pages(root: &Path) -> Vec<Value> {
-    let Ok(repo) = git2::Repository::discover(root) else { return Vec::new() };
+    let Ok(repo) = crate::common::find_repo(root) else { return Vec::new() };
     let Some(workdir) = repo.workdir().map(Path::to_path_buf) else { return Vec::new() };
     let in_repo = |path: &str| root.join(path).strip_prefix(&workdir).map(|p| p.to_string_lossy().replace('\\', "/")).ok();
     // (Only pages inside the project: a repository can bring its pages folder, or a page, as a link to anywhere)
@@ -115,7 +115,7 @@ pub fn changes_since_page(root: &Path, id: &str) -> Result<String, String> {
     crate::common::ensure_inside_root(root, &root.join(&file)).map_err(|_| String::from("That isn't one of the project's pages."))?;
     let text = std::fs::read_to_string(root.join(&file)).map_err(|_| String::from("That isn't one of the project's pages."))?;
     let named = named_files(root, &text);
-    let repo = git2::Repository::discover(root).map_err(|_| String::from("The project isn't in a git repository."))?;
+    let repo = crate::common::find_repo(root).map_err(|_| String::from("The project isn't in a git repository."))?;
     let workdir = repo.workdir().map(Path::to_path_buf).ok_or_else(|| String::from("The repository has no working folder."))?;
     let in_repo = |path: &str| root.join(path).strip_prefix(&workdir).map(|p| p.to_string_lossy().replace('\\', "/")).ok();
     let page_path = in_repo(&file).ok_or_else(|| String::from("The page isn't in the repository."))?;

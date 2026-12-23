@@ -288,6 +288,8 @@ pub struct HttpSend {
     /// Where the address's host is reached instead (a project VPN's port forward on this computer), its name still
     /// the one TLS checks and the request names.
     pub via: Option<std::net::SocketAddr>,
+    /// The server's certificate is accepted whoever signed it: only where a person said so for this server.
+    pub trust_cert: bool,
 }
 
 /// A server's whole answer: its status, headers and body.

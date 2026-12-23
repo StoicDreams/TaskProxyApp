@@ -9,6 +9,7 @@ pub mod datatypes;
 pub mod e2e;
 pub mod events;
 pub mod lifecycle;
+pub mod memory;
 pub mod os;
 pub mod plugins;
 pub mod prelude;

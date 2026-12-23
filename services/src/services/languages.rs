@@ -548,6 +548,9 @@ pub(crate) async fn language_install(
         .ok_or_else(|| format!("{} is not in the language catalog.", id))?;
     let body = download(os.as_ref(), &entry.pack).await?;
     let pack = verify_pack(&entry, &body, &app_public_key(&app_handle)?)?;
+    if let Some(had) = installed().iter().find(|had| had.id == pack.id) {
+        super::self_update::not_older(&pack.name, &pack.version, &had.version)?;
+    }
     let folder = folder(&app_handle)?;
     fs::create_dir_all(&folder).map_err(|err| format!("Languages: {}", err))?;
     write_atomic(&folder.join(format!("{}.json", pack.id)), &body)

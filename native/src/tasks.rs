@@ -23,6 +23,7 @@ use crate::kept_tab::KeptTab;
 use fabric_ui::{CursorIcon, Rect, Role, Sense, Ui, vec2};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
@@ -118,13 +119,33 @@ impl Toggles {
 
 /// An item's fields as markdown: each with content under its `##` heading.
 pub fn details_markdown(item: &Value) -> String {
-    item["fields"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|f| format!("## {}\n\n{}", f["name"].as_str().unwrap_or_default(), f["value"].as_str().unwrap_or_default()))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    fields_markdown(&fields_of(item))
+}
+
+fn fields_of(item: &Value) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    item["fields"].as_array().into_iter().flatten().map(|f| (text(&f["name"]), text(&f["value"]))).collect()
+}
+
+/// Fields (their names and text) as markdown, each under its `##` heading.
+fn fields_markdown(fields: &[(String, String)]) -> String {
+    fields.iter().map(|(name, value)| format!("## {name}\n\n{value}")).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The field holding task number `task` of `fields` drawn as one markdown (`fields_markdown`), and its text with that
+/// task ticked or unticked.
+fn toggle_field_task(fields: &[(String, String)], task: usize) -> Option<(String, String)> {
+    let mut with = fields.to_vec();
+    fields.iter().enumerate().find_map(|(at, (name, value))| {
+        let cell = std::cell::RefCell::new(&mut with);
+        let toggled = fabric_ui::widgets::toggle_task_read(value, task, |text| {
+            let mut with = cell.borrow_mut();
+            with[at].1 = text.to_string();
+            crate::page_media::tasks(&fields_markdown(&with))
+        });
+        with[at].1.clone_from(value);
+        toggled.map(|text| (name.clone(), text))
+    })
 }
 
 fn field_of(item: &Value, name: &str) -> String {
@@ -217,15 +238,16 @@ pub struct TasksPage {
     stories_taken: u64,
     stories_floor: u64,
     stories_key: String,
-    pub list: Option<Result<Value, String>>,
-    pub all: Option<Result<Value, String>>,
+    /// (Shared, not copied: the page is drawn from it every frame)
+    pub list: Option<Result<Rc<Value>, String>>,
+    pub all: Option<Result<Rc<Value>, String>>,
     pub chosen: Option<String>,
     pub item: Option<Result<Value, String>>,
     pub draft: Option<Draft>,
     pub conflict: Option<Value>,
     pub story_search: String,
     stories_asked: Option<String>,
-    pub stories: Option<Result<Value, String>>,
+    pub stories: Option<Result<Rc<Value>, String>>,
     pub story_chosen: Option<String>,
     pub sync: Option<Result<Value, String>>,
     pub note: Option<(String, &'static str)>,
@@ -234,6 +256,9 @@ pub struct TasksPage {
     /// Another item or scope asked for while the item chosen has changes that aren't saved: asked first.
     pub leave: Option<Leave>,
     saving: bool,
+    /// The item (by its id) and its fields as last ticked in its details, while the save that sends them is on its way:
+    /// ticked again meanwhile, it's saved again, and nothing says it has changes that aren't saved.
+    ticking: Option<(String, BTreeMap<String, String>)>,
     /// The pane to bring forward while the list and the item can't both show: the item once one is chosen.
     reveal: Option<fabric_ui::widgets::SplitPane>,
     /// The story's pane to show once one is chosen (when narrow, one pane at a time).
@@ -297,6 +322,7 @@ impl TasksPage {
             confirm_delete: None,
             leave: None,
             saving: false,
+            ticking: None,
             reveal: None,
             story_reveal: None,
         }
@@ -502,12 +528,12 @@ impl TasksPage {
                 // change, arriving after it would show items as they no longer are)
                 Incoming::Listed(number, result) => {
                     if self.list_takes(number) {
-                        self.list = Some(result);
+                        self.list = Some(result.map(Rc::new));
                     }
                 }
                 Incoming::All(number, result) => {
                     if self.list_takes(number) {
-                        self.all = Some(result);
+                        self.all = Some(result.map(Rc::new));
                     }
                 }
                 Incoming::Item(number, id, result) => {
@@ -530,11 +556,12 @@ impl TasksPage {
                 Incoming::Stories(number, result) => {
                     if number > self.stories_taken && number >= self.stories_floor && self.stories_asked.is_some() {
                         self.stories_taken = number;
-                        self.stories = Some(result);
+                        self.stories = Some(result.map(Rc::new));
                     }
                 }
                 Incoming::Saved(id, sent, result) => {
                     self.saving = false;
+                    let ticking = self.ticking.take();
                     // (Another item chosen meanwhile keeps showing: the answer is only said)
                     let shown = self.chosen.as_deref() == Some(id.as_str());
                     match result {
@@ -547,7 +574,16 @@ impl TasksPage {
                                 self.saved(&id, sent.as_ref(), &answer["saved"]);
                             }
                             self.asked = None;
-                            self.note = Some((String::from("Saved."), "success"));
+                            // (A task ticked says nothing; one ticked since goes now, on the file as it is saved)
+                            match self.draft.clone().filter(|d| shown && d.changed() && ticking.as_ref().is_some_and(|t| is_ticked(t, d))) {
+                                Some(draft) => {
+                                    self.ticking = ticking;
+                                    let base = draft.base.clone();
+                                    self.save(&draft, base);
+                                }
+                                None if ticking.is_some() => {}
+                                None => self.note = Some((String::from("Saved."), "success")),
+                            }
                         }
                         Err(err) => self.note = Some((format!("It couldn't be saved: {err}"), "danger")),
                     }
@@ -662,21 +698,23 @@ impl TasksPage {
     /// "Tasks" with Import Pages and New Item at its right (on the dashboard of a scope that can be added to), then
     /// what an action just said.
     fn header_ui(&mut self, ui: &mut Ui) {
-        let list = self.list.clone().and_then(Result::ok).filter(|_| self.tab == 0 && !self.every_project());
+        let shown = self.tab == 0 && !self.every_project() && matches!(self.list, Some(Ok(_)));
         let mut actions = Vec::new();
-        if list.is_some() {
+        if shown {
             if self.scope == 0 {
                 actions.push(crate::widgets::Action::icon("Import Pages", "upload", "secondary"));
             }
             actions.push(crate::widgets::Action::icon("New Item", "plus", "success"));
         }
         let pressed = crate::layout::screen_header(ui, "Tasks", Some("Define a problem, propose solutions, choose one, then track its tasks."), &actions);
-        if let Some(list) = list {
+        if shown {
             if self.scope == 0 && pressed[0].clicked() {
                 self.dialog = Some(dialogs::Dialog::import(&self.app));
             }
-            if pressed.last().is_some_and(|p| p.clicked()) {
-                self.dialog = Some(dialogs::Dialog::new_item(&list, Kind::Problem, None));
+            if pressed.last().is_some_and(|p| p.clicked())
+                && let Some(Ok(list)) = &self.list
+            {
+                self.dialog = Some(dialogs::Dialog::new_item(list, Kind::Problem, None));
             }
         }
         if let Some((text, variant)) = self.note.clone()
@@ -821,7 +859,7 @@ impl TasksPage {
         for unreadable in list["unreadable"].as_array().into_iter().flatten() {
             crate::widgets::alert(ui, &format!("{} can't be read: {}", unreadable["file"].as_str().unwrap_or_default(), unreadable["why"].as_str().unwrap_or_default()), "warning", false);
         }
-        let items: Vec<Value> = list["items"].as_array().cloned().unwrap_or_default();
+        let items = list["items"].as_array().map(Vec::as_slice).unwrap_or_default();
         ui.add_space(crate::layout::ROW_GAP);
         // The list beside the item chosen; one at a time when narrow, the item once one is chosen
         let reveal = self.reveal.take();
@@ -831,7 +869,7 @@ impl TasksPage {
             "tasks-split",
             crate::layout::ListDetail::new("Items and the item chosen", ("Items", "Item")),
             reveal,
-            |ui| ui.scroll_area("tasks-list", f32::INFINITY, |ui| me.borrow_mut().list_ui(ui, &items)),
+            |ui| ui.scroll_area("tasks-list", f32::INFINITY, |ui| me.borrow_mut().list_ui(ui, items)),
             |ui| crate::layout::scroll_clear_of_help(ui, "tasks-item", f32::INFINITY, |ui| me.borrow_mut().item_ui(ui, &list)),
         );
     }
@@ -842,7 +880,7 @@ impl TasksPage {
             if self.toggles.narrows() {
                 ui.weak("No items match the toggles.");
             } else if crate::layout::empty_state(ui, "No items yet", "Items are the problems people have, the solutions proposed for them, and the tasks of the work on the one chosen, kept in priority order with the project.", Some(crate::widgets::Action::icon("New Item", "plus", "success"))) {
-                let list = self.list.clone().and_then(Result::ok).unwrap_or(Value::Null);
+                let list = self.list.clone().and_then(Result::ok).unwrap_or_default();
                 self.dialog = Some(dialogs::Dialog::new_item(&list, Kind::Problem, None));
             }
             return;
@@ -852,7 +890,9 @@ impl TasksPage {
         let dragging = ui.drag_payload::<Moving>().map(|m| m.0.clone());
         for (at, item) in items.iter().enumerate() {
             let id = item["id"].as_str().unwrap_or_default().to_string();
-            let r = ui.push_id(("task", id.as_str()), |ui| row_ui(ui, item, self.chosen.as_deref() == Some(id.as_str())));
+            // (Only those near what's in view are drawn: a project can have thousands)
+            let picked = self.chosen.as_deref() == Some(id.as_str());
+            let Some(r) = ui.near_view(("task", id.as_str()), None, picked || dragging.as_deref() == Some(id.as_str()), |ui| row_ui(ui, item, picked)) else { continue };
             if r.clicked() {
                 chosen = Some(id.clone());
             }
@@ -1030,17 +1070,20 @@ impl TasksPage {
         self.field_tab = tab;
         let draft = self.draft.clone().filter(|d| d.id == id);
         if tab == 0 {
-            let shown = match &draft {
-                Some(d) if d.changed() => details_of_draft(d, &questions),
-                _ => details_markdown(&item),
+            let fields = match &draft {
+                Some(d) if d.changed() => fields_of_draft(d, &questions),
+                _ => fields_of(&item),
             };
+            let shown = fields_markdown(&fields);
             if shown.trim().is_empty() {
                 ui.weak("Nothing written yet: choose a tab above to write it.");
-            } else if self.scope == 0 {
-                // (With the pictures and videos dropped into its fields, from the project's .taskproxy/files)
-                crate::page_media::markdown_ui(ui, &self.app, &shown);
             } else {
-                crate::webui_md::markdown_ui(ui, &shown);
+                // (With the pictures and videos dropped into its fields, from the project's .taskproxy/files)
+                let own = self.scope == 0;
+                let (_, ticked) = crate::webui_md::with_tasks(|| if own { crate::page_media::markdown_ui(ui, &self.app, &shown) } else { crate::webui_md::markdown_ui(ui, &shown) });
+                if let Some((field, text)) = ticked.and_then(|t| toggle_field_task(&fields, t.task)) {
+                    self.tick(&item, field, text);
+                }
             }
         } else if let (Some((field, question)), Some(mut d)) = (questions.get(tab - 1).cloned(), draft.clone()) {
             ui.wrapped_label(&question);
@@ -1052,7 +1095,8 @@ impl TasksPage {
             crate::layout::markdown_editor(ui, &self.app, ("task-field", field.as_str()), text, options);
             self.draft = Some(d);
         }
-        if let Some(d) = self.draft.clone().filter(|d| d.id == id && d.changed()) {
+        // (Nothing said while what was just ticked is being saved)
+        if let Some(d) = self.draft.clone().filter(|d| d.id == id && d.changed() && !self.ticking.as_ref().is_some_and(|t| is_ticked(t, d))) {
             crate::widgets::alert(ui, "This item has changes that aren't saved.", "warning", false);
             let (revert, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Revert", "secondary").clicked(), &[crate::widgets::Action::icon("Save Item", "check", "success").enabled(!self.saving)]);
             if revert {
@@ -1114,6 +1158,23 @@ impl TasksPage {
     pub fn save(&mut self, draft: &Draft, base: Option<String>) {
         let (args, sent) = self.draft_request(draft, base);
         self.send_save(draft.id.clone(), args, Some(sent));
+    }
+
+    /// A task ticked (or unticked) in the item's details: `field` is `text` now, saved at once. With other changes not
+    /// saved yet, it's one more of them, saved with Save Item.
+    fn tick(&mut self, item: &Value, field: String, text: String) {
+        let mut draft = self.draft.clone().filter(|d| item["id"] == d.id.as_str()).unwrap_or_else(|| Draft::of(item));
+        let saved = !draft.changed() || self.ticking.as_ref().is_some_and(|t| is_ticked(t, &draft));
+        draft.fields.insert(field, text);
+        self.draft = Some(draft.clone());
+        if saved {
+            self.ticking = Some((draft.id.clone(), draft.fields.clone()));
+            // (One on its way: this goes once it's answered, on the version that save makes)
+            if !self.saving {
+                let base = draft.base.clone();
+                self.save(&draft, base);
+            }
+        }
     }
 
     /// `tasks_save`'s arguments saving the draft's fields from `base`, and the fields sent.
@@ -1189,8 +1250,9 @@ impl TasksPage {
                 crate::widgets::alert(ui, &err, "danger", false);
                 return;
             }
-            Some(Ok(list)) => list.as_array().cloned().unwrap_or_default(),
+            Some(Ok(list)) => list.clone(),
         };
+        let stories = stories.as_array().map(Vec::as_slice).unwrap_or_default();
         if stories.is_empty() {
             ui.weak(if self.story_search.trim().is_empty() { "No stories yet: a problem is published as one once its solutions are all Done or Cancelled." } else { "No stories match." });
             return;
@@ -1208,9 +1270,10 @@ impl TasksPage {
                 ui.scroll_area("stories-list", f32::INFINITY, |ui| {
                     let mut me = me.borrow_mut();
                     let mut chosen = None;
-                    for story in &stories {
+                    for story in stories {
                         let id = story["id"].as_str().unwrap_or_default();
-                        if ui.push_id(("story", id), |ui| row_ui(ui, story, me.story_chosen.as_deref() == Some(id))).clicked() {
+                        let picked = me.story_chosen.as_deref() == Some(id);
+                        if ui.near_view(("story", id), None, picked, |ui| row_ui(ui, story, picked)).is_some_and(|r| r.clicked()) {
                             chosen = Some(id.to_string());
                         }
                     }
@@ -1253,11 +1316,11 @@ impl TasksPage {
         };
         let list = json!({ "quickTags": [], "tags": [] });
         self.toggles_ui(ui, &list);
-        let mut groups: Vec<(String, Value)> = all["projects"].as_array().into_iter().flatten().map(|p| (p["name"].as_str().unwrap_or_default().to_string(), p.clone())).collect();
-        groups.push((String::from("This Computer"), all["computer"].clone()));
+        let mut groups: Vec<(&str, &Value)> = all["projects"].as_array().into_iter().flatten().map(|p| (p["name"].as_str().unwrap_or_default(), p)).collect();
+        groups.push(("This Computer", &all["computer"]));
         let mut chosen = None;
-        for (name, group) in &groups {
-            let items = group["items"].as_array().cloned().unwrap_or_default();
+        for (name, group) in groups {
+            let items = group["items"].as_array().map(Vec::as_slice).unwrap_or_default();
             if items.is_empty() && group["error"].is_null() {
                 continue;
             }
@@ -1265,9 +1328,10 @@ impl TasksPage {
             if let Some(err) = group["error"].as_str() {
                 ui.weak(err);
             }
-            for item in &items {
+            for item in items {
                 let id = item["id"].as_str().unwrap_or_default();
-                if ui.push_id(("all", name.as_str(), id), |ui| row_ui(ui, item, self.chosen.as_deref() == Some(id))).clicked() {
+                let picked = self.chosen.as_deref() == Some(id);
+                if ui.near_view(("all", name, id), None, picked, |ui| row_ui(ui, item, picked)).is_some_and(|r| r.clicked()) {
                     chosen = Some(id.to_string());
                 }
                 if self.chosen.as_deref() == Some(id) {
@@ -1359,13 +1423,14 @@ impl TasksPage {
     }
 }
 
-/// The draft's fields as markdown, in the kind's order.
-fn details_of_draft(draft: &Draft, questions: &[(String, String)]) -> String {
-    questions
-        .iter()
-        .filter_map(|(name, _)| draft.fields.get(name).filter(|v| !v.trim().is_empty()).map(|v| format!("## {name}\n\n{v}")))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+/// Whether `draft` holds just what was last ticked.
+fn is_ticked(ticking: &(String, BTreeMap<String, String>), draft: &Draft) -> bool {
+    ticking.0 == draft.id && ticking.1 == draft.fields
+}
+
+/// The draft's fields with something in them, in the kind's order.
+fn fields_of_draft(draft: &Draft, questions: &[(String, String)]) -> Vec<(String, String)> {
+    questions.iter().filter_map(|(name, _)| draft.fields.get(name).filter(|v| !v.trim().is_empty()).map(|v| (name.clone(), v.clone()))).collect()
 }
 
 /// Each tag's name to show: an item's own tag by the item's kind and name.

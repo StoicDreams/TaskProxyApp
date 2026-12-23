@@ -418,7 +418,7 @@ pub(crate) fn drafted(repository: &Repository) -> Result<Drafted, String> {
 
 pub(crate) async fn release_draft(app: AppCtx, repo: String) -> Result<Drafted, String> {
     let git_path = git_controller::repo_path_of(&app, &repo)?;
-    crate::app::spawn_blocking(move || drafted(&Repository::open(&git_path).map_err(|e| e.to_string())?))
+    crate::app::spawn_blocking(move || drafted(&crate::common::open_repo(&git_path).map_err(|e| e.to_string())?))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -431,7 +431,7 @@ pub(crate) async fn release_write(app: AppCtx, repo: String, notes: String, requ
     }
     let git_path = git_controller::repo_path_of(&app, &repo)?;
     let commits = crate::app::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         let last = last_tag(&repository)?;
         commits_since(&repository, last.map(|(_, oid)| oid))
     })
@@ -488,7 +488,7 @@ pub(crate) async fn release_save(app: AppCtx, repo: String, ask: SaveAsk) -> Res
     let (version_kept, notes) = (version.clone(), ask.notes.clone());
     let mut said = crate::app::spawn_blocking(move || -> Result<Vec<String>, String> {
         let mut said = Vec::new();
-        let repository = Repository::open(&path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&path).map_err(|e| e.to_string())?;
         if ask.tag {
             // (Refused before anything is written, so a taken tag leaves the changelog as it was)
             make_tag_check(&repository, &version_kept)?;
@@ -516,7 +516,7 @@ pub(crate) async fn release_save(app: AppCtx, repo: String, ask: SaveAsk) -> Res
         let token = git_controller::credentials_for(app.clone(), None);
         let spec = format!("refs/tags/{version}:refs/tags/{version}");
         let pushed = crate::app::spawn_blocking(move || -> Result<(), String> {
-            let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+            let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
             let mut remote = repository.find_remote("origin").map_err(|_| String::from("This repository has no remote named origin."))?;
             git_controller::push_refspec(&mut remote, &spec, token)
         })

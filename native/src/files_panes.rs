@@ -148,6 +148,7 @@ impl Files {
         for (at, response) in bar.tabs.iter().enumerate() {
             ui.context_menu(response, |ui| {
                 let pick = |which: Vec<usize>| Some(which.into_iter().filter_map(|i| tabs.get(i).cloned()).collect());
+                self.copy_entry_item(ui, &tabs[at], false);
                 if ui.menu_item("Close").clicked() {
                     close = pick(vec![at]);
                 }

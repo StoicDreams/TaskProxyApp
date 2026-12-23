@@ -527,7 +527,7 @@ impl AgentsPage {
                         let tool = waiting.get("tool").and_then(Value::as_str).unwrap_or_default();
                         let args = waiting.get("args").map(|a| serde_json::to_string_pretty(a).unwrap_or_default()).unwrap_or_default();
                         let place = waiting.get("environment").and_then(Value::as_str).map(|env| format!(" in {env}, a protected environment")).unwrap_or_default();
-                        crate::widgets::alert(ui, &format!("It wants to use {tool}{place}:\n{args}"), "warning", false);
+                        crate::widgets::alert(ui, &taskproxy::common::plainly(&format!("It wants to use {tool}{place}:\n{args}")), "warning", false);
                         let approve = crate::widgets::Action::icon("Approve", "check", "primary");
                         let (refuse, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Refuse", "secondary").clicked(), &[approve]);
                         // (With the question shown, so an answer is only ever to the question it was given for, never

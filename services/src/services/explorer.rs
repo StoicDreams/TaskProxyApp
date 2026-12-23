@@ -750,19 +750,30 @@ pub(crate) async fn explorer_search(
     .await
 }
 
+/// The file or folder at `path` in `root` (`root` itself for none), never through a link out of it.
+pub(crate) fn entry_at(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let target = if path.trim_matches(['/', '\\', '.']).is_empty() { root.to_path_buf() } else { root.join(relative(path)?) };
+    ensure_inside_root(root, &target).map_err(|err| format!("{}: {}", CONTEXT, err))?;
+    Ok(target)
+}
+
+/// Puts the file or folder itself on the clipboard, to paste into a chat, an email or a folder.
+pub(crate) async fn explorer_copy(app: &AppCtx, state: &CurrentProject, path: String) -> Result<(), String> {
+    let target = entry_at(&root_of(&state)?, &path)?;
+    if !target.exists() {
+        return Err(format!("{CONTEXT}: {path} isn't there any more."));
+    }
+    let os = crate::os::of(app);
+    crate::app::spawn_blocking(move || crate::services::clipboard::copy_files(os.as_ref(), vec![target])).await.map_err(|err| err.to_string())?
+}
+
 /// Shows the file or folder in the system's file manager.
 pub(crate) async fn explorer_reveal(
     app: AppCtx,
     state: &CurrentProject,
     path: String,
 ) -> Result<(), String> {
-    let root = root_of(&state)?;
-    let target = if path.trim_matches(['/', '\\', '.']).is_empty() {
-        root.clone()
-    } else {
-        root.join(relative(&path)?)
-    };
-    ensure_inside_root(&root, &target).map_err(|err| format!("{}: {}", CONTEXT, err))?;
+    let target = entry_at(&root_of(&state)?, &path)?;
     app.host()
         .reveal(&target)
         .map_err(|err| format!("{}: {}", CONTEXT, err))
@@ -770,6 +781,24 @@ pub(crate) async fn explorer_reveal(
 
 #[cfg(test)]
 mod tests {
+    /// The file itself goes on the clipboard, never one outside the project or gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_is_copied_as_itself_only_from_inside_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.png"), [1]).unwrap();
+        fs::write(dir.path().join("outside.png"), [4]).unwrap();
+        assert_eq!(entry_at(&root, "a.png"), Ok(root.join("a.png")));
+        assert_eq!(entry_at(&root, ""), Ok(root.clone()));
+        assert!(entry_at(&root, "../outside.png").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("outside.png"), root.join("link.png")).unwrap();
+            assert!(entry_at(&root, "link.png").is_err());
+        }
+    }
+
     #[test]
     fn a_files_bytes_are_read_only_inside_the_project_and_up_to_the_size_asked() {
         let dir = tempfile::tempdir().unwrap();

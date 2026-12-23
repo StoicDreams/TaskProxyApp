@@ -10,11 +10,29 @@ const PROJECTS_FILENAME: &str = "projects.data.enc";
 pub(crate) const APPDATA_FILENAME: &str = "app.data.enc";
 
 const NONCE_LENGTH: usize = 12;
+/// How a data file whose key is made with Argon2id starts, followed by the salt, the nonce and the encrypted data. One
+/// from before 2026-12-22 is only the nonce and the data, its key the security key's plain SHA-256, which a stolen
+/// file's key could be guessed against billions of times a second. Those are still read, and written this way.
+const STRONG: &[u8; 8] = b"TPXDATA2";
+const SALT_LENGTH: usize = 16;
+/// What making a key costs, in KiB and passes: RFC 9106's choice for a computer whose memory is shared, about a tenth
+/// of a second, once per salt while the app runs (`key_for`). Changing either needs a `STRONG` of its own.
+const KEY_MEMORY: u32 = 64 * 1024;
+const KEY_PASSES: u32 = 3;
+const KEY_LANES: u32 = 4;
 const UNREADABLE_SUFFIX: &str = ".unreadable";
 /// What the name of a file a restored one took the place of ends with (before an id), kept beside it.
 const REPLACED_SUFFIX: &str = ".replaced";
 
 static MEMORY_PASSPHRASE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Held while an encrypted file is written, from reading the security key on, and all through a change of that key: a
+/// file is never written with the key just replaced, nor converted (`strengthen_older_files`) over a newer save.
+static WRITING: Mutex<()> = Mutex::new(());
+
+fn writing() -> std::sync::MutexGuard<'static, ()> {
+    WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Set once a test or recording forgot the key (`forget_memory_passphrase`), so the process has none, as on a first
 /// run; until then it has the throwaway key (see `memory_only`).
@@ -407,6 +425,7 @@ pub(crate) async fn save_json_to_local_storage(
     let file_path = get_app_data_path(app_handle, file_name).await?;
     let data_type_string = data_type.to_string();
     let result = task::spawn_blocking(move || {
+        let _writing = writing();
         let passphrase = get_passphrase()?;
         store_encrypted(&file_path, passphrase.expose_secret(), json.as_bytes())
             .map_err(|err| format!("Error saving {}: {}", data_type_string, err))?;
@@ -466,6 +485,7 @@ pub(crate) fn read_encrypted_now(path: &Path) -> Result<Option<Vec<u8>>, String>
 
 /// Encrypts and writes a file now, on this thread, as the other `.enc` files are written.
 pub(crate) fn write_encrypted_now(path: &Path, plain: &[u8]) -> Result<(), String> {
+    let _writing = writing();
     let passphrase = get_passphrase()?;
     store_encrypted(path, passphrase.expose_secret(), plain)
 }
@@ -478,30 +498,81 @@ pub(crate) fn app_data_dir(app_handle: &AppCtx) -> Result<PathBuf, String> {
     app_handle.data_dir()
 }
 
-fn cipher_for(passphrase: &str) -> Aes256Gcm {
-    let mut hasher = Sha256::new();
-    hasher.update(passphrase.as_bytes());
-    let key_bytes = hasher.finalize();
-    Aes256Gcm::new_from_slice(&key_bytes).expect("SHA-256 output is always 32 bytes")
+/// The cipher of a file from before Argon2id (see `STRONG`): only ever read with.
+fn older_cipher(passphrase: &str) -> Aes256Gcm {
+    Aes256Gcm::new_from_slice(&Sha256::digest(passphrase.as_bytes())).expect("SHA-256 output is always 32 bytes")
+}
+
+type Salt = [u8; SALT_LENGTH];
+
+/// A key made: the hash of the security key it's of, its salt, and the key.
+type MadeKey = ([u8; 32], Salt, [u8; 32]);
+/// The keys made, the newest last.
+static KEYS: Mutex<Vec<MadeKey>> = Mutex::new(Vec::new());
+/// The salt files are written with: the one of the first file read, so all of them come to share it and the app makes
+/// one key as it starts, or a new random one.
+static SALT: Mutex<Option<Salt>> = Mutex::new(None);
+
+/// The key `passphrase` gives with `salt`, made once and kept while the app runs. Held while it's made, so files read
+/// at the same time wait for the one key rather than each making it.
+fn key_for(passphrase: &str, salt: &Salt) -> Result<[u8; 32], String> {
+    const MOST_KEPT: usize = 16;
+    let of: [u8; 32] = Sha256::digest(passphrase.as_bytes()).into();
+    let mut keys = KEYS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((.., key)) = keys.iter().find(|(whose, with, _)| *whose == of && with == salt) {
+        return Ok(*key);
+    }
+    let unmade = |err: argon2::Error| format!("The encryption key couldn't be made: {err}");
+    let cost = argon2::Params::new(KEY_MEMORY, KEY_PASSES, KEY_LANES, Some(32)).map_err(unmade)?;
+    let mut key = [0u8; 32];
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, cost).hash_password_into(passphrase.as_bytes(), salt, &mut key).map_err(unmade)?;
+    if keys.len() >= MOST_KEPT {
+        keys.remove(0);
+    }
+    keys.push((of, *salt, key));
+    Ok(key)
+}
+
+fn cipher_for(passphrase: &str, salt: &Salt) -> Result<Aes256Gcm, String> {
+    Ok(Aes256Gcm::new_from_slice(&key_for(passphrase, salt)?).expect("the key is 32 bytes"))
+}
+
+/// Whether `encrypted` is a file from before Argon2id.
+fn is_older(encrypted: &[u8]) -> bool {
+    !encrypted.is_empty() && !encrypted.starts_with(STRONG)
 }
 
 fn encrypt_bytes(passphrase: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = cipher_for(passphrase);
+    let salt = *SALT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(rand::random);
+    let cipher = cipher_for(passphrase, &salt)?;
     let nonce = Nonce::<Aes256Gcm>::generate(); // 96-bits; 12 bytes
     let ciphertext = cipher
         .encrypt(&nonce, plain)
         .map_err(|err| format!("Failed to encrypt: {}", err))?;
-    let mut encrypted = nonce.to_vec();
+    let mut encrypted = [STRONG.as_slice(), &salt, &nonce].concat();
     encrypted.extend_from_slice(&ciphertext);
     Ok(encrypted)
 }
 
 fn decrypt_bytes(passphrase: &str, encrypted: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(strong) = encrypted.strip_prefix(STRONG) else {
+        return decrypt_with(older_cipher(passphrase), encrypted);
+    };
+    let Some((salt, sealed)) = strong.split_first_chunk::<SALT_LENGTH>() else {
+        return Err(String::from("Data file is corrupted."));
+    };
+    let plain = decrypt_with(cipher_for(passphrase, salt)?, sealed)?;
+    SALT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert(*salt);
+    Ok(plain)
+}
+
+/// What `encrypted`, a nonce and what was encrypted with it, holds.
+fn decrypt_with(cipher: Aes256Gcm, encrypted: &[u8]) -> Result<Vec<u8>, String> {
     if encrypted.len() < NONCE_LENGTH {
         return Err(String::from("Data file is corrupted."));
     }
     let (nonce_bytes, ciphertext) = encrypted.split_at(NONCE_LENGTH);
-    cipher_for(passphrase)
+    cipher
         .decrypt(&Nonce::<Aes256Gcm>::try_from(nonce_bytes).map_err(|_| String::from("Data file is corrupted."))?, ciphertext)
         .map_err(|err| format!("Failed to decrypt file: {}", err))
 }
@@ -517,7 +588,7 @@ fn store_encrypted(path: &Path, passphrase: &str, plain: &[u8]) -> Result<(), St
         quarantine_file(path).map_err(|err| err.to_string())?;
     }
     let encrypted = encrypt_bytes(passphrase, plain)?;
-    write_atomic(path, &encrypted).map_err(|err| err.to_string())
+    crate::common::write_private(path, &encrypted).map_err(|err| err.to_string())
 }
 
 fn quarantine_file(path: &Path) -> io::Result<()> {
@@ -539,16 +610,55 @@ fn quarantine_file(path: &Path) -> io::Result<()> {
 }
 
 fn encrypted_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
+    let mut files: Vec<PathBuf> = data_folders(dir)
+        .iter()
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
         .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "enc"))
         .collect();
     files.sort();
     files
+}
+
+/// The data folder and those in it, which keep encrypted files of their own (AI chats, agents' memory, test history), a
+/// few deep (2026-12-22: only the data folder's own files were given a new security key, and the rest couldn't be read
+/// from then on). A link to a folder is never followed.
+fn data_folders(dir: &Path) -> Vec<PathBuf> {
+    const DEEPEST: usize = 3;
+    let mut all = vec![dir.to_path_buf()];
+    let mut from = 0;
+    for _ in 0..DEEPEST {
+        let to = all.len();
+        for at in from..to {
+            let Ok(entries) = fs::read_dir(&all[at]) else { continue };
+            all.extend(entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()));
+        }
+        from = to;
+    }
+    all
+}
+
+/// Writes the data files from before Argon2id again with it (`STRONG`), as the app starts: the ones it wouldn't save
+/// soon too. One the key can't read is left as it is.
+pub fn strengthen_older_files(dir: &Path) {
+    let older = |path: &Path| {
+        let mut start = Vec::new();
+        fs::File::open(path).and_then(|file| io::Read::read_to_end(&mut io::Read::take(file, STRONG.len() as u64), &mut start)).is_ok() && is_older(&start)
+    };
+    for path in encrypted_files(dir).into_iter().filter(|path| older(path)) {
+        // (Read again under the lock: it may have been saved since)
+        let _writing = writing();
+        let Ok(passphrase) = get_passphrase() else { return };
+        let Ok(existing) = fs::read(&path) else { continue };
+        if !is_older(&existing) {
+            continue;
+        }
+        let Ok(plain) = decrypt_bytes(passphrase.expose_secret(), &existing) else { continue };
+        let written = encrypt_bytes(passphrase.expose_secret(), &plain).and_then(|bytes| crate::common::write_private(&path, &bytes).map_err(|err| err.to_string()));
+        if let Err(err) = written {
+            eprintln!("{path:?} keeps its older encryption: {err}");
+        }
+    }
 }
 
 /// Decrypt every data file with the old key and encrypt it with the new one, without
@@ -574,12 +684,10 @@ fn reencrypt_files(
 
 /// Put quarantined files back when the given key can read them. Returns how many were restored.
 fn restore_unreadable_files(dir: &Path, passphrase: &str) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut quarantined: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
+    let mut quarantined: Vec<PathBuf> = data_folders(dir)
+        .iter()
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
         .filter(|path| {
             path.file_name()
                 .is_some_and(|name| name.to_string_lossy().contains(UNREADABLE_SUFFIX))
@@ -631,6 +739,7 @@ fn has_readable_files(dir: &Path, passphrase: &str) -> bool {
 /// Switch to a new passphrase, carrying all stored data over to it.
 /// Returns true when data on disk now differs from what the app has in memory.
 fn apply_new_passphrase(dir: &Path, new_key: String) -> Result<bool, String> {
+    let _writing = writing();
     let old_key = get_passphrase()
         .ok()
         .map(|key| key.expose_secret().to_string());
@@ -651,7 +760,7 @@ fn apply_new_passphrase(dir: &Path, new_key: String) -> Result<bool, String> {
         *cache = Some(new_key.clone());
     }
     for (path, bytes) in rekeyed {
-        write_atomic(&path, &bytes)
+        crate::common::write_private(&path, &bytes)
             .map_err(|err| format!("Failed to re-encrypt {:?}: {}", path, err))?;
     }
     let restored = restore_unreadable_files(dir, &new_key);
@@ -802,6 +911,53 @@ pub(crate) mod tests {
         assert_eq!(get_passphrase().unwrap().expose_secret(), THROWAWAY_KEY);
     }
 
+    /// `plain` encrypted as the app did before 2026-12-22.
+    fn older_bytes(passphrase: &str, plain: &[u8]) -> Vec<u8> {
+        let nonce = Nonce::<Aes256Gcm>::generate();
+        [nonce.to_vec(), older_cipher(passphrase).encrypt(&nonce, plain).unwrap()].concat()
+    }
+
+    /// Files are encrypted with a key made by Argon2id and never by the older way, which is still read; a file whose
+    /// salt was changed isn't.
+    #[test]
+    fn a_file_is_written_with_a_key_that_is_slow_to_guess() {
+        assert_eq!(decrypt_bytes("key", &older_bytes("key", b"before")).unwrap(), b"before");
+        let mut sealed = encrypt_bytes("key", b"now").unwrap();
+        assert!(sealed.starts_with(STRONG) && is_older(&older_bytes("key", b"before")) && !is_older(&sealed));
+        let salt: Salt = sealed[STRONG.len()..][..SALT_LENGTH].try_into().unwrap();
+        assert_ne!(key_for("key", &salt).unwrap().as_slice(), Sha256::digest(b"key").as_slice());
+        assert_ne!(key_for("key", &salt).unwrap(), key_for("key", &[7; SALT_LENGTH]).unwrap(), "another salt, another key");
+        assert_eq!(decrypt_bytes("key", &sealed).unwrap(), b"now");
+        sealed[STRONG.len()] ^= 1;
+        assert!(decrypt_bytes("key", &sealed).is_err());
+        assert!(decrypt_bytes("key", STRONG).unwrap_err().contains("corrupted"));
+    }
+
+    /// As the app starts, files from before are written again with the stronger key, those in folders too, with what
+    /// they hold kept; one the key can't read stays as it was.
+    #[test]
+    fn older_files_are_converted_and_unreadable_ones_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (chats, other) = (dir.path().join("ai-chats"), dir.path().join("other.enc"));
+        fs::create_dir(&chats).unwrap();
+        let files = [dir.path().join("app.data.enc"), chats.join("one.enc")];
+        for file in &files {
+            fs::write(file, older_bytes(THROWAWAY_KEY, b"kept")).unwrap();
+        }
+        let unreadable = older_bytes("another key", b"theirs");
+        fs::write(&other, &unreadable).unwrap();
+        strengthen_older_files(dir.path());
+        for file in &files {
+            assert!(!is_older(&fs::read(file).unwrap()), "{file:?}");
+            assert_eq!(read_encrypted_now(file).unwrap().unwrap(), b"kept");
+        }
+        assert_eq!(fs::read(&other).unwrap(), unreadable);
+        // Converted once: the next start leaves them alone
+        let before = fs::read(&files[0]).unwrap();
+        strengthen_older_files(dir.path());
+        assert_eq!(fs::read(&files[0]).unwrap(), before);
+    }
+
     #[test]
     fn encrypted_round_trip_requires_the_right_key() {
         let encrypted = encrypt_bytes("right", b"secret").unwrap();
@@ -861,8 +1017,12 @@ pub(crate) mod tests {
         for name in ["app.data.enc", "projects.data.enc", "abc.enc", "abc.cp.enc"] {
             store_encrypted(&dir.path().join(name), "old", name.as_bytes()).unwrap();
         }
+        fs::create_dir_all(dir.path().join("ai-chats/shop")).unwrap();
+        for name in ["ai-chats/list.enc", "ai-chats/shop/chat.enc"] {
+            store_encrypted(&dir.path().join(name), "old", Path::new(name).file_name().unwrap().to_string_lossy().as_bytes()).unwrap();
+        }
         let rekeyed = reencrypt_files(dir.path(), "old", "new").unwrap();
-        assert_eq!(rekeyed.len(), 4);
+        assert_eq!(rekeyed.len(), 6, "those in its folders too");
         assert!(has_readable_files(dir.path(), "old"));
         for (path, bytes) in rekeyed {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();

@@ -64,6 +64,21 @@ fn job_of(app: &AppCtx, id: &str) -> AgentJob {
     jobs(app).jobs.lock().unwrap().iter().find(|j| j.id == id).cloned().unwrap()
 }
 
+/// A file that usually holds secrets is read only once allowed, though reading asks nothing otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_asks_before_it_reads_a_file_of_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = project(dir.path(), true);
+    std::fs::write(dir.path().join("repo/.env"), "KEY=kept-here-only").unwrap();
+    let heard: Arc<Mutex<Vec<String>>> = Arc::default();
+    let asker = scripted(vec![r#"{"tool": "read_file", "args": {"path": ".env"}}"#, r#"{"done": "Left it."}"#], heard.clone());
+    let id = agent_run(app.clone(), String::from("tidy"), asker).unwrap();
+    until("waiting to read", || job_of(&app, &id).state == "waiting").await;
+    agent_approve(&app, id.clone(), false, job_of(&app, &id).waiting).unwrap();
+    until("done", || job_of(&app, &id).state == "done").await;
+    assert!(heard.lock().unwrap().iter().all(|asked| !asked.contains("kept-here-only")));
+}
+
 /// A job reads a file (secrets masked before the model sees it), asks before writing one, writes it once approved,
 /// and ends with what the model said.
 #[tokio::test(flavor = "multi_thread")]
@@ -306,6 +321,12 @@ fn paths_stay_inside_and_code_writes_always_ask() {
         assert!(!writes_code_at(&root, "notes.txt"));
     }
     assert!(writes_code(".taskproxy/agents/a.json") && writes_code("scripts/Deploy.PS1") && !writes_code("notes.txt"));
+    for runs in ["package.json", "web/build.rs", "Makefile", ".github/workflows/ci.yml", ".husky/pre-commit", "x.proxsh", "Dockerfile.dev", "vite.config.ts", ".taskproxy\\triggers.json", "./.cargo/config.toml"] {
+        assert!(writes_code(runs), "{runs}");
+    }
+    for plain in ["", "docs/a.md", "src/main.rs", "src/config.ts", "CHANGELOG.md", "data/services.json"] {
+        assert!(!writes_code(plain), "{plain}");
+    }
 }
 
 /// A file is read only as far as the model could be given it, and search passes over files too big to be text.

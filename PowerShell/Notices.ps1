@@ -147,7 +147,7 @@ function Add-Line([string]$Line = '') { [void]$body.Append($Line).Append("`n") }
 Add-Line 'THIRD-PARTY NOTICES FOR TASK PROXY'
 Add-Line
 Add-Line 'Task Proxy is Copyright Stoic Dreams, licensed under the MIT License or the Apache License 2.0, at your'
-Add-Line "option (texts [$(Get-Number (Get-Text (Join-Path $root 'Docs/LICENSE-MIT')))] and [$(Get-Number (Get-Text (Join-Path $root 'Docs/LICENSE-APACHE')))] at the end)."
+Add-Line "option (texts [$(Get-Number (Get-Text (Join-Path $root 'LICENSE-MIT')))] and [$(Get-Number (Get-Text (Join-Path $root 'LICENSE-APACHE')))] at the end)."
 Add-Line
 Add-Line 'It includes the software below, written by others, each under its own licence. Each entry names its licence and'
 Add-Line 'the licence and notice texts that come with it, which are written at the end, each once, by number. Where a crate'

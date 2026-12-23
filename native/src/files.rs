@@ -7,6 +7,7 @@ use fabric_ui::widgets::code_editor::{CodeEditor, EditorEvent, Selection as Care
 use fabric_ui::{Direction, Rect, Ui, vec2};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use taskproxy::app::AppCtx;
@@ -177,6 +178,10 @@ pub fn found_marks(lines: &[String], found: &fabric_ui::widgets::Found, chosen: 
 
 /// A file or folder being dragged to another folder in the tree.
 struct Moving(String);
+
+/// A file being dragged by what isn't moved in the tree (its preview, a file found by name): it only goes out of the
+/// window, into another app.
+struct Sharing;
 
 /// What the tree's chosen entry is being given: a new file or folder in it, a new name, or the trash.
 #[derive(Clone, Debug, PartialEq)]
@@ -553,7 +558,7 @@ pub struct Files {
     highlight: Highlighter,
     /// The project the files are of: a project opened since starts everything again.
     pub project: Option<String>,
-    pub folders: BTreeMap<String, Vec<Entry>>,
+    pub folders: BTreeMap<String, Rc<Vec<Entry>>>,
     pub expanded: BTreeSet<String>,
     /// The chosen entry is scrolled into sight once its row is drawn (a tab shown: its file).
     reveal: bool,
@@ -1093,6 +1098,49 @@ impl Files {
         });
     }
 
+    /// Copies the file or folder itself, to paste into another app.
+    fn copy_entry(&mut self, path: &str) {
+        let copied = path.to_string();
+        self.call("explorer_copy", json!({ "path": path }), move |result| match result {
+            Ok(_) => Incoming::Changed { note: format!("Copied {copied}. Paste it into a chat, an email or a folder."), dirs: Vec::new() },
+            Err(err) => Incoming::Failed(err),
+        });
+    }
+
+    /// Copy File (or Copy Folder) in a menu for `path`. On this computer's own screen only: a remote browser's
+    /// clipboard isn't this computer's.
+    fn copy_entry_item(&mut self, ui: &mut Ui, path: &str, dir: bool) {
+        if !crate::remote_screens::is_remote() && ui.menu_item(if dir { "Copy Folder" } else { "Copy File" }).clicked() {
+            self.copy_entry(path);
+        }
+    }
+
+    /// The drag in progress is of `path`: past the window's edge it goes on as the file itself, for another app to
+    /// take. Not from a remote browser's screen, whose computer hasn't the file.
+    fn drag_out(&self, ui: &mut Ui, path: &str) {
+        if !crate::remote_screens::is_remote() {
+            ui.drag_files_out(taskproxy::shell_view::project_file_path(&self.app, path).into_iter().collect());
+        }
+    }
+
+    /// The picture of `path` drawn at `rect` in Preview: dragged into another app as its file, and its menu.
+    fn picture_ui(&mut self, ui: &mut Ui, path: &str, rect: Rect) {
+        let id = ui.make_id(("picture", path));
+        let response = ui.interact(rect, id, fabric_ui::Sense::DRAG);
+        if ui.drag_source(&response, Sharing) {
+            ui.drag_ghost(|ui| {
+                ui.label(path.rsplit('/').next().unwrap_or(path));
+            });
+            self.drag_out(ui, path);
+        }
+        ui.context_menu(&response, |ui| {
+            self.copy_entry_item(ui, path, false);
+            if ui.menu_item("Copy Path").clicked() {
+                self.copy_path(path);
+            }
+        });
+    }
+
     /// The tree's menu for `path` (a folder when `dir`; the project's top folder when empty), as the web one has it.
     fn tree_menu(&mut self, ui: &mut Ui, path: &str, dir: bool) {
         let folder = if dir { path.to_string() } else { parent_of(path) };
@@ -1115,6 +1163,9 @@ impl Files {
         }
         if proxy::convertible(path, dir) && ui.menu_item("Convert to Proxy Terminal").clicked() {
             self.convert_to_proxy(path, false);
+        }
+        if !path.is_empty() {
+            self.copy_entry_item(ui, path, dir);
         }
         if ui.menu_item("Copy Path").clicked() {
             self.copy_path(path);
@@ -1427,7 +1478,7 @@ impl Files {
     fn receive(&mut self, item: Incoming) {
         match item {
             Incoming::Listed { dir, entries } => {
-                self.folders.insert(dir, entries);
+                self.folders.insert(dir, Rc::new(entries));
             }
             Incoming::Read { path, value } => {
                 // (The draft is forgotten only once it shows: taken first, a read that failed, wasn't text, or came after
@@ -2451,7 +2502,7 @@ impl Files {
         self.refresh_on_focus();
         // New entries go in the chosen folder, or the chosen file's
         let dir = self.chosen.as_ref().map(|path| {
-            let is_dir = self.folders.values().flatten().any(|entry| entry.path == *path && entry.dir);
+            let is_dir = self.folders.get(&parent_of(path)).is_some_and(|entries| entries.iter().any(|entry| entry.path == *path && entry.dir));
             if is_dir { path.clone() } else { parent_of(path) }
         });
         let dir = dir.unwrap_or_default();
@@ -2687,11 +2738,11 @@ impl Files {
     }
 
     /// Notes a tree row drawn, for the keys.
-    fn note_row(&mut self, response: &fabric_ui::Response, path: &str, dir: bool, open: bool, depth: usize) {
-        if response.has_focus {
+    fn note_row(&mut self, id: fabric_ui::Id, focused: bool, path: &str, dir: bool, open: bool, depth: usize) {
+        if focused {
             self.tree_focus = Some(self.tree_rows.len());
         }
-        self.tree_rows.push(TreeKeyRow { path: path.to_string(), id: response.id, dir, open, depth });
+        self.tree_rows.push(TreeKeyRow { path: path.to_string(), id, dir, open, depth });
     }
 
     /// The tree's keys, on the row with focus: Up and Down (Home, End) move to the row before or after, choosing it;
@@ -2750,13 +2801,17 @@ impl Files {
                 mark: self.marks.get(path).copied(),
                 unsaved: self.is_unsaved(path),
             };
-            let response = crate::widgets::tree_row(ui, &row);
-            self.note_row(&response, path, false, false, 0);
+            let (id, drawn) = crate::widgets::tree_row_near(ui, ("found", path), row.chosen, |ui| crate::widgets::tree_row(ui, &row));
+            self.note_row(id, drawn.as_ref().is_some_and(|r| r.has_focus), path, false, false, 0);
+            let Some(response) = drawn else { continue };
             if response.clicked() {
                 self.chosen = Some(path.clone());
                 self.open(path);
             }
             ui.context_menu(&response, |ui| self.tree_menu(ui, path, false));
+            if ui.drag_source(&response, Sharing) {
+                self.drag_out(ui, path);
+            }
         }
     }
 
@@ -2773,7 +2828,7 @@ impl Files {
         if dir.is_empty() && entries.is_empty() {
             ui.weak("This project has no files.");
         }
-        for entry in entries {
+        for entry in entries.iter() {
             if entry.ignored && self.hide_ignored {
                 continue;
             }
@@ -2791,14 +2846,23 @@ impl Files {
                 mark: self.marks.get(&entry.path).copied(),
                 unsaved: !entry.dir && self.is_unsaved(&entry.path),
             };
-            let response = crate::widgets::tree_row(ui, &row);
-            self.note_row(&response, &entry.path, entry.dir, open, depth);
+            // (Only the rows near what's in view are drawn: an open folder can hold tens of thousands)
+            let (id, drawn) = crate::widgets::tree_row_near(ui, ("entry", &entry.path), chosen, |ui| crate::widgets::tree_row(ui, &row));
+            self.note_row(id, drawn.as_ref().is_some_and(|r| r.has_focus), &entry.path, entry.dir, open, depth);
+            let Some(response) = drawn else {
+                if open {
+                    self.folder_ui(ui, &entry.path, depth + 1);
+                }
+                continue;
+            };
             if chosen && self.reveal {
                 ui.scroll_to_rect(response.rect);
                 self.reveal = false;
             }
             ui.context_menu(&response, |ui| self.tree_menu(ui, &entry.path, entry.dir));
-            ui.drag_source(&response, Moving(entry.path.clone()));
+            if ui.drag_source(&response, Moving(entry.path.clone())) {
+                self.drag_out(ui, &entry.path);
+            }
             if entry.dir {
                 // Another entry dropped on its row moves into it
                 if let Some(Moving(from)) = ui.drop_target::<Moving>(response.rect) {
@@ -3131,7 +3195,8 @@ impl Files {
         ui.scroll_area("problems", f32::INFINITY, |ui| {
             for (path, list) in &self.problems {
                 let fixes = self.fixes.get(path);
-                ui.push_id(("problems-of", path), |ui| {
+                // (Only what's near the view is drawn: a language server can find thousands)
+                ui.near_view(("problems-of", path), None, false, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(path);
                         // The language server's own Fix All, where it has one, then Fix All with AI
@@ -3150,19 +3215,10 @@ impl Files {
                     });
                 });
                 for (at, place) in list.iter().enumerate() {
-                    let (severity, message) = place
-                        .text
-                        .split_once('\u{1}')
-                        .unwrap_or(("error", place.text.as_str()));
-                    let text = format!(
-                        "{}:{}  {}: {}",
-                        place.line + 1,
-                        place.ch + 1,
-                        severity,
-                        message
-                    );
-                    let offered = fixes.and_then(|f| f.each.get(&(place.line, place.ch, place.text.clone())).cloned());
-                    ui.push_id(("problem", path, at), |ui| {
+                    ui.near_view(("problem", path, at), None, false, |ui| {
+                        let (severity, message) = place.text.split_once('\u{1}').unwrap_or(("error", place.text.as_str()));
+                        let text = format!("{}:{}  {}: {}", place.line + 1, place.ch + 1, severity, message);
+                        let offered = fixes.and_then(|f| f.each.get(&(place.line, place.ch, place.text.clone())).cloned());
                         ui.horizontal(|ui| {
                             // The language server's quick fix, where it has one
                             if let Some(title) = offered {
@@ -3207,14 +3263,9 @@ impl Files {
         ui.weak(&format!("{} references", self.references.len()));
         let mut chosen = None;
         ui.scroll_area("references", f32::INFINITY, |ui| {
-            for place in &self.references {
-                if ui
-                    .selectable(
-                        false,
-                        &format!("{}:{}:{}", place.path, place.line + 1, place.ch + 1),
-                    )
-                    .clicked()
-                {
+            for (at, place) in self.references.iter().enumerate() {
+                let r = ui.near_view(("reference", at), None, false, |ui| ui.selectable(false, &format!("{}:{}:{}", place.path, place.line + 1, place.ch + 1)));
+                if r.is_some_and(|r| r.clicked()) {
                     chosen = Some(place.clone());
                 }
             }
@@ -3669,6 +3720,31 @@ mod tests {
         assert_eq!(marks["sub"], 'M');
         assert_eq!(marks["lib/new.rs"], 'M');
         assert!(!marks.contains_key("old.rs"));
+    }
+
+    /// Of a folder with thousands of files, only the rows near what's in view are drawn, and the keys still go to any.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_trees_rows_near_the_view_are_drawn_and_the_keys_reach_the_rest() {
+        use fabric_ui::Key;
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        let entries = (0..5000).map(|n| Entry { name: format!("f{n:04}.txt"), path: format!("src/f{n:04}.txt"), dir: false, ignored: false }).collect();
+        files.borrow_mut().receive(Incoming::Listed { dir: "src".into(), entries });
+        files.borrow_mut().expanded.insert("src".into());
+        harness.steps(2);
+        let shown = |h: &Harness| h.tree().dump().matches("TreeItem").count();
+        assert!(shown(&harness) < 150, "{}", shown(&harness));
+        assert!(harness.query(Role::TreeItem, "f0001.txt").is_some() && harness.query(Role::TreeItem, "f4000.txt").is_none());
+        // End goes to the last row, far below, and Up to the one before it
+        harness.focus(Role::TreeItem, "src").step();
+        harness.press(Key::End).steps(4);
+        let last = files.borrow().tree_rows.last().map(|r| r.path.clone());
+        assert_eq!(files.borrow().chosen, last);
+        harness.press(Key::Up).steps(4);
+        let before = files.borrow().tree_rows.iter().rev().nth(1).map(|r| r.path.clone());
+        assert_eq!(files.borrow().chosen, before);
+        assert!(shown(&harness) < 150, "{}", shown(&harness));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5728,6 +5804,57 @@ mod tests {
         let remote = items(true);
         assert!(remote.iter().any(|l| l == "Copy Path"), "{remote:?}");
         assert!(!remote.iter().any(|l| l == "Reveal in File Manager" || l == "Open in VS Code"), "{remote:?}");
+        // Nor Copy File: the clipboard it would go to isn't theirs
+        assert!(here.iter().any(|l| l == "Copy File") && !remote.iter().any(|l| l == "Copy File"), "{here:?} {remote:?}");
+    }
+
+    /// Copy File puts the file itself on the clipboard, from the menu (2026-12-22, Erik: to share files in a chat).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copy_file_puts_the_file_itself_on_the_clipboard() {
+        let (app, dir) = project().await;
+        let played = taskproxy::os::play(&app);
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        harness.step();
+        harness.right_click(Role::TreeItem, "README.md");
+        harness.click(Role::MenuItem, "Copy File");
+        until(&files, &mut harness, |files| files.note.is_some()).await;
+        let Some(taskproxy::os::Clip::Files(copied)) = played.clipboard() else { panic!("{:?}", played.clipboard()) };
+        assert_eq!(copied, vec![dir.path().join("repo/README.md")]);
+        crate::ui::settled(&mut harness).await;
+    }
+
+    /// A file of the tree, or the picture in Preview, dragged past the window's edge goes on as the file itself for
+    /// another app to take; within the window, a row still moves to the folder it's dropped on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_dragged_past_the_windows_edge_goes_out_as_itself() {
+        let (app, dir) = project().await;
+        let logo = r##"<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"##;
+        std::fs::write(dir.path().join("repo/logo.svg"), logo).unwrap();
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        files.borrow_mut().open("logo.svg");
+        until(&files, &mut harness, |files| files.tabs.first().is_some_and(|tab| tab.editor.is_some())).await;
+        harness.step();
+        harness.click(Role::RadioButton, "Preview");
+        until(&files, &mut harness, |files| files.tabs[0].drawing.as_ref().is_some_and(|d| d.texture().is_some())).await;
+        harness.step();
+        let drag_out = |harness: &mut Harness<'static>, from: fabric_ui::Vec2| {
+            let mut gone = Vec::new();
+            let outside = vec2(550.0, 900.0);
+            for (at, pressed) in [(from, true), (from + vec2(0.0, 30.0), false), (outside, false), (outside, false)] {
+                harness.run(fabric_ui::UiInput { pointer: Some(at), primary: fabric_ui::ButtonState { down: true, pressed, released: false }, ..Default::default() });
+                gone.extend(harness.output().files_dragged_out.clone());
+            }
+            harness.release_at(outside);
+            gone
+        };
+        let row = harness.get(Role::TreeItem, "README.md").rect.center();
+        assert_eq!(drag_out(&mut harness, row), vec![dir.path().join("repo/README.md")]);
+        let picture = harness.get(Role::Image, "logo.svg").rect.center();
+        assert_eq!(drag_out(&mut harness, picture), vec![dir.path().join("repo/logo.svg")]);
+        assert!(files.borrow().note.is_none(), "nothing moved: {:?}", files.borrow().note);
+        crate::ui::settled(&mut harness).await;
     }
 
     /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.

@@ -615,7 +615,12 @@ async fn mysql(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Result
         let tls = mysql_async::SslOpts::default().with_danger_accept_invalid_certs(target.trust_cert);
         opts = opts.ssl_opts(Some(if target.via.is_some() { tls.with_danger_tls_hostname_override(Some(target.host.clone())) } else { tls }));
     }
-    let mut conn = mysql_async::Conn::new(opts).await.map_err(|err| format!("MySQL refused: {}", why(&err, &target.host)))?;
+    let mut connected = mysql_async::Conn::new(opts.clone()).await;
+    // (When offered: a local server without it is connected to without it)
+    if target.tls == "prefer" && matches!(connected, Err(mysql_async::Error::Driver(mysql_async::DriverError::NoClientSslFlagFromServer))) {
+        connected = mysql_async::Conn::new(opts.ssl_opts(None::<mysql_async::SslOpts>)).await;
+    }
+    let mut conn = connected.map_err(|err| format!("MySQL refused: {}", why(&err, &target.host)))?;
     conn.query_drop(if ask.read_only { "START TRANSACTION READ ONLY" } else { "START TRANSACTION" }).await.map_err(|e| e.to_string())?;
     let ran = if ask.params.is_empty() {
         match conn.query_iter(ask.sql.as_str()).await {
@@ -719,6 +724,31 @@ fn surreal_url(target: &Target) -> String {
     format!("{scheme}://{}:{}", target.host, target.port)
 }
 
+/// `target` with its encryption settled: when offered (a local server only), whether the server answers with it, or
+/// only without. Asked before a query is sent, so neither it nor the password goes unencrypted to one that has it.
+async fn surreal_settled(os: &Arc<dyn crate::os::Os>, target: &Target) -> Target {
+    const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut settled = target.clone();
+    if target.tls != "prefer" {
+        return settled;
+    }
+    for tls in ["require", "disable"] {
+        settled.tls = String::from(tls);
+        let ask = crate::os::HttpSend { method: String::from("GET"), url: format!("{}/health", surreal_url(&settled)), headers: Vec::new(), body: Vec::new(), most: 64 * 1024, timeout: ANSWERS_WITHIN, via: surreal_via(target), trust_cert: target.trust_cert };
+        if os.http_send(ask).await.is_ok() {
+            return settled;
+        }
+    }
+    // (Neither answered: what's wrong is said for the encrypted one)
+    settled.tls = String::from("require");
+    settled
+}
+
+/// Where a SurrealDB server is reached instead: the VPN's forward, when there is one.
+fn surreal_via(target: &Target) -> Option<std::net::SocketAddr> {
+    target.via.as_ref().and_then(|(at, port)| format!("{at}:{port}").parse().ok())
+}
+
 /// SurrealDB's answer to `sql`: each statement's result, or the first one's error.
 async fn surreal_ask(os: &Arc<dyn crate::os::Os>, target: &Target, sql: &str, params: &[String]) -> Result<Vec<Value>, String> {
     let mut url = url::Url::parse(&format!("{}/sql", surreal_url(target))).map_err(|err| err.to_string())?;
@@ -736,7 +766,7 @@ async fn surreal_ask(os: &Arc<dyn crate::os::Os>, target: &Target, sql: &str, pa
         let pair = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{}:{}", target.user, target.password));
         headers.push((String::from("Authorization"), format!("Basic {pair}")));
     }
-    let send = crate::os::HttpSend { method: String::from("POST"), url: url.to_string(), headers, body: sql.as_bytes().to_vec(), most: 64 * 1024 * 1024, timeout: super::MOST_TIMEOUT, via: target.via.as_ref().and_then(|(at, port)| format!("{at}:{port}").parse().ok()) };
+    let send = crate::os::HttpSend { method: String::from("POST"), url: url.to_string(), headers, body: sql.as_bytes().to_vec(), most: 64 * 1024 * 1024, timeout: super::MOST_TIMEOUT, via: surreal_via(target), trust_cert: target.trust_cert };
     let reply = os.http_send(send).await?;
     let answer: Value = serde_json::from_slice(&reply.body).map_err(|_| format!("SurrealDB answered {}: {}", reply.status, String::from_utf8_lossy(&reply.body).chars().take(300).collect::<String>()))?;
     if !(200..300).contains(&reply.status) {
@@ -782,11 +812,12 @@ pub(crate) fn surreal_set(result: Value, most: usize) -> ResultSet {
 
 async fn surreal(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Result<Vec<ResultSet>, String> {
     // (SurrealDB's HTTP API can't roll a read back and still answer it: what reads is judged by its words alone)
-    let results = surreal_ask(&os, target, &ask.sql, &ask.params).await?;
+    let results = surreal_ask(&os, &surreal_settled(&os, target).await, &ask.sql, &ask.params).await?;
     Ok(results.into_iter().map(|r| surreal_set(r, ask.rows)).collect())
 }
 
 async fn surreal_schema(os: Arc<dyn crate::os::Os>, target: &Target) -> Result<Value, String> {
+    let target = &surreal_settled(&os, target).await;
     let db = surreal_ask(&os, target, "INFO FOR DB", &[]).await?.into_iter().next().unwrap_or(Value::Null);
     let tables: Vec<String> = db["tables"].as_object().or(db["tb"].as_object()).map(|t| t.keys().cloned().collect()).unwrap_or_default();
     let mut rows = Vec::new();

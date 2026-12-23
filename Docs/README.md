@@ -2,7 +2,7 @@
 
 <img src="https://www.taskproxy.com/ms-icon-310x310.png" alt="Stoic Dreams Task Proxy Logo" title="Stoic Dreams Task Proxy Logo" style="float:right;margin-top:-50px;height:60px;width:60px">
 
-[Version: 0.4.33](https://github.com/StoicDreams/TaskProxyApp)
+[Version: 0.4.34](https://github.com/StoicDreams/TaskProxyApp)
 
 [![Task Proxy GitHub Actions][gh-image]][gh-checks]
 
@@ -124,7 +124,7 @@ pwsh ./PowerShell/TestScripts.ps1
 
 Licensed under either of, at your option:
 
-- the MIT License ([LICENSE-MIT](LICENSE-MIT))
-- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- the MIT License ([LICENSE-MIT](../LICENSE-MIT))
+- the Apache License, Version 2.0 ([LICENSE-APACHE](../LICENSE-APACHE))
 
 Unless you say otherwise, any contribution you submit for inclusion in this work, as defined in the Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.

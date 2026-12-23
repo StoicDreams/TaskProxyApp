@@ -68,6 +68,15 @@ pub fn is_newer(offered: &str, current: &str) -> bool {
     matches!((numbers(offered), numbers(current)), (Some(offered), Some(current)) if offered > current)
 }
 
+/// Refuses `offered` in place of a newer installed `had`: an older one is signed too, so offered in its place it would
+/// bring back what was fixed since. For plugins, language packs and theme packages.
+pub(crate) fn not_older(name: &str, offered: &str, had: &str) -> Result<(), String> {
+    if is_newer(had, offered) {
+        return Err(format!("{name} {offered} is older than the one installed. Remove it first to go back to an older version."));
+    }
+    Ok(())
+}
+
 /// Notes as written for people: the release upload writes line ends escaped (`\\n`) into `update.json`, so notes with
 /// no line end of their own have theirs read back (2026-12-07: a release's showed as one heading, `\\n` and all).
 fn unescaped_notes(notes: &str) -> String {
@@ -128,6 +137,17 @@ pub fn verify(data: &[u8], signature: &str, public_key: &str) -> Result<(), Stri
         .map_err(|err| format!("The update's signature could not be read: {err}"))?;
     key.verify(data, &signature, false)
         .map_err(|_| String::from("The update's signature doesn't match, so it wasn't installed."))
+}
+
+/// Whether a signature that checked out is of the release offered: it names its version, which is signed with it, so an
+/// old release (or anything else the same key signed) is never installed as a new one.
+fn signed_as(signature: &str, version: &str) -> Result<(), String> {
+    let signature = Signature::decode(&decode(signature)?).map_err(|err| format!("The update's signature could not be read: {err}"))?;
+    match signature.trusted_comment().split('\t').find_map(|part| part.strip_prefix("version:")) {
+        Some(signed) if signed == version => Ok(()),
+        Some(signed) => Err(format!("The update was signed as {signed}, not {version}, so it wasn't installed.")),
+        None => Err(String::from("The update's signature names no version, so it wasn't installed.")),
+    }
 }
 
 /// How much a manifest of releases may be.
@@ -194,6 +214,7 @@ pub async fn download_with(
         return Err(format!("The update couldn't be downloaded: the server answered {}.", answer.status));
     }
     verify(&answer.body, &offer.signature, public_key)?;
+    signed_as(&offer.signature, &offer.version)?;
     Ok(answer.body)
 }
 
@@ -335,6 +356,13 @@ fn swap_bundle(bundle: &Path, new: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_older_package_never_replaces_a_newer_one() {
+        assert!(super::not_older("Rust", "2.9.0", "2.10.0").unwrap_err().contains("older"));
+        assert!(super::not_older("Rust", "2.10.0", "2.10.0").is_ok(), "the same again");
+        assert!(super::not_older("Rust", "2.11.0", "2.10.0").is_ok());
+    }
+
     /// An update on Windows restarts the app, as "Update installed and app restarting" says: NSIS starts it again
     /// only when asked with `/R`.
     #[test]
@@ -363,6 +391,10 @@ mod tests {
     const KEY: &str = include_str!("../../tests/fixtures/plugins/test-signing.key.pub");
     const SIGNED: &[u8] = include_bytes!("../../tests/fixtures/plugins/test/plugin.wasm");
     const SIGNATURE: &str = include_str!("../../tests/fixtures/plugins/test/plugin.wasm.sig");
+    /// A release signed as tools/sign-update signs one, as version 2.4.0, by a key made for this test alone.
+    const RELEASE: &[u8] = b"the app";
+    const RELEASE_KEY: &str = include_str!("../../tests/fixtures/update/release.key.pub");
+    const RELEASE_SIGNATURE: &str = include_str!("../../tests/fixtures/update/app.sig");
 
     fn manifest(version: &str, url: &str) -> Vec<u8> {
         serde_json::json!({
@@ -465,13 +497,20 @@ mod tests {
         let url = "https://cdn.example/native.AppImage";
         played
             .answer(UPDATE_ENDPOINT, 200, manifest("2.4.0", url))
-            .answer(url, 200, SIGNED);
+            .answer(url, 200, RELEASE);
         let offer = check_with(&played, UPDATE_ENDPOINT, "linux-x86_64", "2.3.9")
             .await
             .unwrap()
             .unwrap();
-        let offer = Offer { signature: SIGNATURE.into(), ..offer };
-        assert_eq!(download_with(&played, &offer, KEY).await.unwrap(), SIGNED);
+        let offer = Offer { signature: RELEASE_SIGNATURE.into(), ..offer };
+        assert_eq!(download_with(&played, &offer, RELEASE_KEY).await.unwrap(), RELEASE);
+        // (An old release offered as a newer one, and a signature naming no version, are signed too, and refused)
+        let as_newer = Offer { version: "2.5.0".into(), ..offer.clone() };
+        assert!(download_with(&played, &as_newer, RELEASE_KEY).await.unwrap_err().contains("signed as 2.4.0, not 2.5.0"));
+        let other = "https://cdn.example/plugin.wasm";
+        played.answer(other, 200, SIGNED);
+        let unnamed = Offer { url: other.into(), signature: SIGNATURE.into(), ..offer.clone() };
+        assert!(download_with(&played, &unnamed, KEY).await.unwrap_err().contains("names no version"));
         assert_eq!(played.asked()[0].headers, [("Accept".into(), "application/json".into())]);
         assert!(played.asked().iter().all(|asked| asked.https_only), "the manifest and the download are asked over https only");
         // A test's own computer has no network, so the CDN is never asked

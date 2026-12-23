@@ -354,13 +354,18 @@ async fn http_get(request: HttpGet) -> Result<HttpAnswer, String> {
 }
 
 async fn http_send(request: HttpSend) -> Result<HttpReply, String> {
-    // (Through a VPN's forward: a client of its own that reaches the host there)
-    let routed = match (request.via, url::Url::parse(&request.url).ok().and_then(|u| u.host_str().map(String::from))) {
-        (Some(via), Some(host)) => {
-            crate::common::use_tls();
-            Some(reqwest::Client::builder().user_agent("TaskProxy").resolve(&host, via).redirect(kept_redirects()).build().map_err(|err| err.to_string())?)
+    // (Through a VPN's forward, a client of its own that reaches the host there; to a server whose own certificate is
+    // trusted, one that takes it)
+    let forward = request.via.zip(url::Url::parse(&request.url).ok().and_then(|u| u.host_str().map(String::from)));
+    let routed = if forward.is_some() || request.trust_cert {
+        crate::common::use_tls();
+        let mut own = reqwest::Client::builder().user_agent("TaskProxy").redirect(kept_redirects()).danger_accept_invalid_certs(request.trust_cert);
+        if let Some((via, host)) = &forward {
+            own = own.resolve(host, *via);
         }
-        _ => None,
+        Some(own.build().map_err(|err| err.to_string())?)
+    } else {
+        None
     };
     // (A request as written carries its own headers, secrets among them: a redirect elsewhere is the answer, never
     // followed with them)
@@ -843,7 +848,7 @@ mod tests {
         // (Loopback's port 1, where nothing listens: refused at once)
         let url = format!("http://127.0.0.1:1/hooks/{}?token={}", "path-secret-1234", "query-secret-5678");
         let get = HttpGet { url: url.clone(), headers: Vec::new(), most: 1024, https_only: false, timeout: Duration::from_secs(30) };
-        let send = HttpSend { method: String::from("POST"), url, headers: Vec::new(), body: Vec::new(), most: 1024, timeout: Duration::from_secs(30), via: None };
+        let send = HttpSend { method: String::from("POST"), url, headers: Vec::new(), body: Vec::new(), most: 1024, timeout: Duration::from_secs(30), via: None, trust_cert: false };
         for err in [http_get(get).await.unwrap_err(), http_send(send).await.unwrap_err()] {
             assert!(err.starts_with("Could not reach 127.0.0.1"), "{err}");
             assert!(!err.contains("secret") && !err.contains("/hooks"), "{err}");

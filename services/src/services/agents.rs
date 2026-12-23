@@ -445,7 +445,7 @@ pub fn coding_script(worktree: &Path, task: &str, command: &str) -> String {
 /// Everything changed in `worktree`'s files committed on its branch, by the repository's own signature (else Task
 /// Proxy's): the commit's id, or None when nothing changed.
 pub fn commit_worktree(worktree: &Path, message: &str) -> Result<Option<String>, String> {
-    let repo = git2::Repository::open(worktree).map_err(|e| e.to_string())?;
+    let repo = crate::common::open_repo(worktree).map_err(|e| e.to_string())?;
     let mut index = repo.index().map_err(|e| e.to_string())?;
     index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None).map_err(|e| e.to_string())?;
     index.update_all(["*"].iter(), None).map_err(|e| e.to_string())?;
@@ -475,7 +475,7 @@ async fn coding_job(app: &AppCtx, root: &Path, agent: &Agent, id: &str, why: &st
     {
         let (root, worktree, branch, name) = (root.to_path_buf(), worktree.clone(), branch.clone(), name.clone());
         crate::app::spawn_blocking(move || -> Result<(), String> {
-            let repo = git2::Repository::open(&root).map_err(|_| String::from("A coding agent works in a git repository: the project's folder isn't one."))?;
+            let repo = crate::common::open_repo(&root).map_err(|_| String::from("A coding agent works in a git repository: the project's folder isn't one."))?;
             let head = repo.head().and_then(|h| h.peel_to_commit()).map_err(|_| String::from("The repository has no commit to start from."))?;
             let mut made = repo.branch(&branch, &head, false).map_err(|e| e.to_string())?;
             let added = {
@@ -530,7 +530,7 @@ async fn coding_job(app: &AppCtx, root: &Path, agent: &Agent, id: &str, why: &st
         crate::app::spawn_blocking(move || {
             let committed = commit_worktree(&worktree, &message);
             let _ = std::fs::remove_dir_all(&worktree);
-            if let Ok(repo) = git2::Repository::open(&root)
+            if let Ok(repo) = crate::common::open_repo(&root)
                 && let Ok(tree) = repo.find_worktree(&name)
             {
                 let mut prune = git2::WorktreePruneOptions::new();
@@ -758,11 +758,31 @@ fn writes_code_at(root: &Path, path: &str) -> bool {
             .is_some_and(|real| writes_code(&real.to_string_lossy()))
 }
 
-/// Whether writing `path` could change what runs: the project's own settings for scripts, agents, triggers and
-/// services (`.taskproxy/`), or a script. Such a write always asks first.
+/// Whether writing `path` could change what runs by itself or by a routine command: a tool's own settings (a folder or
+/// file starting with a dot, as `.taskproxy`, `.github`, `.husky` or `.cargo`), a script, or what a build, test or
+/// install follows (2026-12-22: only `.taskproxy` and some scripts were). Such a write always asks first, and Auto
+/// checks it.
 pub fn writes_code(path: &str) -> bool {
-    let path = path.trim().trim_start_matches("./").replace('\\', "/").to_lowercase();
-    path.starts_with(".taskproxy/") || path.ends_with(".ps1") || path.ends_with(".psm1") || path.ends_with(".sh") || path.ends_with(".cmd") || path.ends_with(".bat")
+    let path = path.trim().replace('\\', "/").to_lowercase();
+    let parts: Vec<&str> = path.split('/').map(|part| part.trim_end_matches([' ', '.'])).filter(|part| !part.is_empty()).collect();
+    let Some(name) = parts.last() else { return false };
+    let ending = name.rsplit_once('.').map_or("", |(_, ending)| ending);
+    parts.iter().any(|part| part.starts_with('.'))
+        || ["ps1", "psm1", "psd1", "proxsh", "sh", "bash", "zsh", "fish", "ksh", "cmd", "bat", "vbs", "wsf", "mk", "cmake", "gradle", "csproj", "fsproj", "vbproj", "vcxproj", "props", "targets", "service", "timer", "desktop", "tf", "nix"].contains(&ending)
+        || ["makefile", "gnumakefile", "justfile", "rakefile", "gemfile", "procfile", "vagrantfile", "jenkinsfile", "brewfile", "gradlew", "mvnw", "package.json", "deno.json", "deno.jsonc", "cargo.toml", "build.rs", "pyproject.toml", "setup.py", "setup.cfg", "conftest.py", "noxfile.py", "tox.ini", "pom.xml", "cmakelists.txt", "composer.json", "go.mod", "trunk.toml", "global.json", "nuget.config", "build.gradle.kts", "settings.gradle.kts", "build.zig", "azure-pipelines.yml", "bitbucket-pipelines.yml", "taskfile.yml", "taskfile.yaml", "lefthook.yml"].contains(name)
+        || ["dockerfile", "containerfile", "docker-compose", "compose.y", "gulpfile", "gruntfile"].iter().any(|start| name.starts_with(start))
+        || (["js", "cjs", "mjs", "ts", "cts", "mts"].contains(&ending) && name.contains(".config."))
+}
+
+/// Whether `path` of the project at `root`, by its name or by where it really is, usually holds secrets: read only once
+/// the user allows it, since what's read goes to the model (2026-12-22).
+pub(crate) fn reads_secrets(root: &Path, path: &str) -> bool {
+    let named = |path: &str| super::secret_scan::secret_file(&path.replace('\\', "/")).is_some();
+    named(path.trim())
+        || crate::common::safe_relative_path(path.trim())
+            .ok()
+            .and_then(|relative| crate::common::real_relative(root, &root.join(relative)))
+            .is_some_and(|real| named(&real.to_string_lossy()))
 }
 
 fn cut(text: String) -> String {
@@ -816,6 +836,9 @@ pub(crate) fn blocking_tool(app: &AppCtx, root: &Path, tool: &str, args: &Value)
                     }
                     let Ok(body) = std::fs::read_to_string(entry.path()) else { continue };
                     let rel = entry.path().strip_prefix(&root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+                    if super::secret_scan::secret_file(&rel).is_some() {
+                        continue;
+                    }
                     for (n, line) in body.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&needle)).take(5) {
                         found.push(format!("{rel}:{}: {}", n + 1, line.trim()));
                     }
@@ -825,7 +848,7 @@ pub(crate) fn blocking_tool(app: &AppCtx, root: &Path, tool: &str, args: &Value)
         }
         "git_log" => {
             let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
-            git2::Repository::discover(&root).map_err(|e| e.to_string()).and_then(|repo| {
+            crate::common::find_repo(&root).map_err(|e| e.to_string()).and_then(|repo| {
                 let mut walk = repo.revwalk().map_err(|e| e.to_string())?;
                 walk.push_head().map_err(|e| e.to_string())?;
                 Ok(walk
@@ -1076,7 +1099,9 @@ async fn work(app: &AppCtx, root: &Path, agent: &Agent, id: &str, asker: Asker) 
         let protected = if tool == "run_script" || tool == "run_page_script" { app.state::<crate::datatypes::CurrentProject>().lock().ok().and_then(|p| super::page_scripts::protected_environment(&p.data)) } else { None };
         // (And a write that could change what runs: a script, or the project's own settings)
         let writes_code = tool == "write_file" && writes_code_at(root, args["path"].as_str().unwrap_or_default());
-        if *changes && (!agent.alone.contains(&tool) || protected.is_some() || writes_code) {
+        // (And reading a file that usually holds secrets, whatever it may do alone)
+        let secrets = tool == "read_file" && reads_secrets(root, args["path"].as_str().unwrap_or_default());
+        if secrets || (*changes && (!agent.alone.contains(&tool) || protected.is_some() || writes_code)) {
             // Asks first, and waits
             let (send, wait) = tokio::sync::oneshot::channel();
             if let Ok(mut answers) = jobs(app).answers.lock() {

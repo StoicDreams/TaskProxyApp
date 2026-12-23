@@ -215,26 +215,47 @@ pub fn secret_hint(value: &str) -> Option<String> {
 
 /// Output as a remote device is sent it: each secret value in it replaced by `***`.
 pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
-    let mut redacted = text.to_string();
-    for secret in secrets {
-        if redacted.contains(secret.as_str()) {
-            redacted = redacted.replace(secret.as_str(), "***");
+    Masker::new(secrets).mask(text).into_owned()
+}
+
+/// Every form of some secrets that's masked, worked out once for masking many texts (2026-12-22: a search worked them
+/// out again for every line of every file).
+#[derive(Clone)]
+pub(crate) struct Masker(Vec<String>);
+
+impl Masker {
+    pub(crate) fn new(secrets: &[String]) -> Self {
+        let mut forms = Vec::with_capacity(secrets.len() * 2);
+        for secret in secrets {
+            forms.push(secret.clone());
+            // (And as JSON writes it, its quotes, backslashes and new lines escaped)
+            let written = Value::from(secret.as_str()).to_string();
+            let written = &written[1..written.len() - 1];
+            if written != secret {
+                forms.push(written.to_string());
+            }
+            // (And its hint, `abc***xyz`, as previews and run details show a secret on this computer: a browser sees
+            // none of a secret, not even its ends)
+            forms.extend(secret_hint(secret));
         }
-        // (And as JSON writes it, its quotes, backslashes and new lines escaped)
-        let written = Value::from(secret.as_str()).to_string();
-        let written = &written[1..written.len() - 1];
-        if written != secret && redacted.contains(written) {
-            redacted = redacted.replace(written, "***");
-        }
-        // (And its hint, `abc***xyz`, as previews and run details show a secret on this computer: a browser sees
-        // none of a secret, not even its ends)
-        if let Some(hint) = secret_hint(secret)
-            && redacted.contains(&hint)
-        {
-            redacted = redacted.replace(&hint, "***");
-        }
+        Masker(forms)
     }
-    redacted
+
+    /// The masker for the lines of `text`: only the forms found in it, most often none.
+    pub(crate) fn within(&self, text: &str) -> Self {
+        Masker(self.0.iter().filter(|form| text.contains(form.as_str())).cloned().collect())
+    }
+
+    /// `text` with each form in it replaced by `***`, in the order of the secrets.
+    pub(crate) fn mask<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        let mut masked = std::borrow::Cow::Borrowed(text);
+        for form in &self.0 {
+            if masked.contains(form.as_str()) {
+                masked = std::borrow::Cow::Owned(masked.replace(form.as_str(), "***"));
+            }
+        }
+        masked
+    }
 }
 
 /// The secret values the app knows now, for masking output sent to remote devices: those filled into scripts, and

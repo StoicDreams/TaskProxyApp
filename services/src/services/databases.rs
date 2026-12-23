@@ -63,7 +63,8 @@ pub struct Place {
     pub file: String,
     /// SurrealDB: the namespace.
     pub namespace: String,
-    /// `require`, `prefer` (the default) or `disable`.
+    /// `require`, `prefer` (the default) or `disable`: a choice only for a database `on_local_network`, as every other
+    /// is always `require`.
     pub tls: String,
     /// The server's certificate is accepted whoever signed it (a company's own, or a server's own).
     pub trust_cert: bool,
@@ -375,11 +376,14 @@ const CHANGING: [&str; 48] = [
 /// Functions a read's transaction can't hold back: they reach another connection or server (`dblink_exec`, SQL
 /// Server's `OPENQUERY`), another session, or the server's own files, whatever is rolled back after. Found anywhere
 /// in the text, quotes too, as a quoted name (`"dblink_exec"(...)`) calls one as well as a bare one does.
-const REACHING_OUT: [&str; 27] = [
+const REACHING_OUT: [&str; 41] = [
     "DBLINK", "DBLINK_EXEC", "DBLINK_SEND_QUERY", "DBLINK_OPEN", "DBLINK_CONNECT", "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND", "PG_RELOAD_CONF",
     "PG_ROTATE_LOGFILE", "LO_IMPORT", "LO_EXPORT", "LO_UNLINK", "LO_PUT", "PG_LOGICAL_EMIT_MESSAGE", "PG_SWITCH_WAL", "PG_PROMOTE",
     "PG_CREATE_RESTORE_POINT", "PG_CREATE_LOGICAL_REPLICATION_SLOT", "PG_CREATE_PHYSICAL_REPLICATION_SLOT", "PG_DROP_REPLICATION_SLOT",
     "PG_FILE_WRITE", "PG_FILE_UNLINK", "PG_FILE_RENAME", "OPENQUERY", "OPENROWSET", "OPENDATASOURCE", "PG_FILE_SYNC",
+    "PG_LOGICAL_SLOT_GET_CHANGES", "PG_LOGICAL_SLOT_GET_BINARY_CHANGES", "PG_REPLICATION_SLOT_ADVANCE", "PG_STAT_RESET", "PG_STAT_RESET_SHARED",
+    "PG_STAT_RESET_SINGLE_TABLE_COUNTERS", "PG_STAT_RESET_SINGLE_FUNCTION_COUNTERS", "PG_STAT_RESET_SLRU", "PG_STAT_RESET_REPLICATION_SLOT",
+    "PG_STAT_STATEMENTS_RESET", "PG_WAL_REPLAY_PAUSE", "PG_WAL_REPLAY_RESUME", "PG_BACKUP_START", "PG_BACKUP_STOP",
 ];
 /// How a statement that only reads starts.
 const READING: [&str; 10] = ["SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE", "PRAGMA", "INFO"];
@@ -635,6 +639,24 @@ fn default_port(kind: &str) -> u16 {
     }
 }
 
+/// Whether `host` is this computer (`localhost`) or an address on a private network. Any other name counts as elsewhere,
+/// even one that leads to such an address here: where it leads can change.
+pub fn on_local_network(host: &str) -> bool {
+    let host = host.trim().trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost") || host.parse().is_ok_and(crate::remote::webrtc::is_local)
+}
+
+/// The encryption a connection to `place` uses: always required, whatever its file says, unless the database is on
+/// this computer or a local address (2026-12-22).
+fn tls_for(place: &Place) -> String {
+    let chosen = match place.tls.as_str() {
+        _ if !on_local_network(&place.host) => "require",
+        "" => "prefer",
+        chosen => chosen,
+    };
+    String::from(chosen)
+}
+
 /// The target `connection` reaches in `env`, its password read from its variable.
 fn target_of(root: &std::path::Path, connection: &Connection, env: &str, project: &std::collections::HashMap<String, Value>, global: &std::collections::HashMap<String, Value>) -> Result<Target, String> {
     let place = place_in(connection, env)?;
@@ -659,7 +681,7 @@ fn target_of(root: &std::path::Path, connection: &Connection, env: &str, project
         password,
         file,
         namespace: place.namespace.clone(),
-        tls: if place.tls.is_empty() { String::from("prefer") } else { place.tls.clone() },
+        tls: tls_for(place),
         trust_cert: place.trust_cert,
         via: None,
     })

@@ -536,7 +536,7 @@ pub(crate) fn git_repos(root: &Path, selected: Option<&str>) -> Vec<GitRepoInfo>
         .iter()
         .map(|repo| {
             let path = if repo.is_empty() { root.to_path_buf() } else { root.join(repo) };
-            let remotes = git2::Repository::open(&path)
+            let remotes = crate::common::open_repo(&path)
                 .ok()
                 .map(|repository| {
                     let names = repository.remotes().ok();
@@ -581,7 +581,7 @@ pub(crate) fn without_userinfo(url: &str) -> String {
 
 /// The branch HEAD points at, even before its first commit. `None` when HEAD is detached.
 pub(crate) fn current_branch(repo: &Path) -> Option<String> {
-    let repository = git2::Repository::open(repo).ok()?;
+    let repository = crate::common::open_repo(repo).ok()?;
     let head = repository.find_reference("HEAD").ok()?;
     head.symbolic_target().ok()??
         .strip_prefix("refs/heads/")

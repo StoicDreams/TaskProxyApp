@@ -82,7 +82,7 @@ subtitle: ""
 - **What takes the room**: The **Maintenance** tab lists every file in the repository's history, largest first: its versions, their size together, the largest, and whether it was deleted since. **Read Again** reads it again.
 - **Remove from History**: Tick files and click **Remove from History** to take them out of every commit of every local branch and tag, as if never added. They stay on disk, untracked (add them to `.gitignore`).
 - **Start History Again**: Makes the branch checked out one commit holding its files now.
-- **Compact Repository**: Lets go of what no branch or tag refers to any more, so the folder shrinks (it runs git's own `gc`, so git must be installed).
+- **Compact Repository**: Lets go of what no branch or tag refers to any more, so the folder shrinks (it runs git's own `gc`, so git must be installed). git starts any program the repository's settings name, so in a project you haven't trusted it asks to trust it first, with **Trust Project & Compact**.
 - **Force Push**: Sends every local branch and tag over origin's. Commits on origin that your branches don't have, such as others' pushed since you last pulled, are lost from it. Everyone else working on the repository must then clone it afresh, or reset to it.
 - Each asks first, and needs every change committed. What each branch was is noted in `.git/taskproxy-rewrite.log`, so it can be put back (`git branch -f name <commit>`) until you compact.
 

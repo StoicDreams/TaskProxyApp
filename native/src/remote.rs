@@ -71,6 +71,8 @@ pub struct Remote {
     peers_taken: u64,
     /// What a Your Computers action said, shown by its buttons.
     pub peer_note: Option<(String, &'static str)>,
+    /// A computer whose key is asked about before it's allowed, or its new key trusted, its code shown.
+    checking: Option<KeyCheck>,
     /// A computer whose screen to open (`/computer/{id}`), for the shell.
     pub open_screen: Option<String>,
 }
@@ -176,6 +178,7 @@ impl Remote {
             log: None,
             note: None,
             confirm_remove: None,
+            checking: None,
             notices: Vec::new(),
             peers: None,
             peers_asked: false,
@@ -464,6 +467,9 @@ impl Remote {
         }
         ui.wrapped_label("Allow a computer to let it connect to this one and sync variables with it. Connecting to one works once it allows this computer. Sync keeps the variables switched to Sync in the Variables tool the same on both.");
         let computers = self.peers.as_ref().and_then(|p| p["computers"].as_array().cloned()).unwrap_or_default();
+        if let Some(code) = self.peers.as_ref().and_then(|p| p["code"].as_str()) {
+            ui.wrapped_label(&format!("This computer's key code is {code}. Another computer shows it before it allows this one."));
+        }
         if self.peers.is_some() && computers.is_empty() {
             ui.wrapped_label("No other computer on your account has Remote Connections on.");
         }
@@ -606,7 +612,12 @@ impl Remote {
             }
             if let Some((cmd, id, arg)) = act {
                 self.peer_note = None;
+                // (Its key's code is compared first: once allowed, that key may do everything here)
+                let code = computers.iter().find(|c| c["desktopId"] == id.as_str()).and_then(|c| c["code"].as_str());
+                let check = code.map(|code| KeyCheck { desktop_id: id.clone(), name: self.peer_name(&id), code: code.to_string(), new_key: cmd == "peer_trust_key" });
                 match cmd {
+                    "peer_allow" if arg == true && check.is_some() => self.checking = check,
+                    "peer_trust_key" if check.is_some() => self.checking = check,
                     "open" => self.open_screen = Some(id),
                     "peer_allow" => self.call("peer_allow", json!({ "desktopId": id, "on": arg }), |r| Some(match r {
                         Ok(_) => Incoming::PeersChanged,
@@ -621,6 +632,21 @@ impl Remote {
                     }
                     _ => self.peer_act(cmd, &id),
                 }
+            }
+        }
+        if let Some(check) = &self.checking {
+            let mut open = true;
+            let (title, message, go) = check.asks();
+            let answer = ui.confirm_dialog(&mut open, title, &message, go, "Cancel");
+            if answer == Some(true) {
+                let (cmd, args) = check.command();
+                self.call(cmd, args, |r| Some(match r {
+                    Ok(_) => Incoming::PeersChanged,
+                    Err(err) => Incoming::PeerNote(err, "danger"),
+                }));
+            }
+            if answer.is_some() || !open {
+                self.checking = None;
             }
         }
         if refreshed {
@@ -644,6 +670,37 @@ impl Remote {
                 ui.label(extra);
             }
         });
+    }
+}
+
+/// A computer's key to compare with what that computer shows, before it's allowed or its new key trusted.
+struct KeyCheck {
+    desktop_id: String,
+    name: String,
+    code: String,
+    /// Its key changed, and the new one is to be trusted; else it's to be allowed.
+    new_key: bool,
+}
+
+impl KeyCheck {
+    /// The dialog's title, what it says, and its button.
+    fn asks(&self) -> (&'static str, String, &'static str) {
+        let KeyCheck { name, code, .. } = self;
+        let compare = format!("{name}'s key code is {code}. Check that {name} shows the same code as its own, in Tools, Account, Your Computers.");
+        if self.new_key {
+            ("Trust New Key", format!("{compare} If it doesn't, choose Cancel."), "Trust New Key")
+        } else {
+            ("Allow Computer", format!("{compare} Once allowed, it can do everything on this computer that you can in Task Proxy."), "Allow")
+        }
+    }
+
+    /// What going ahead runs: the code goes with it, so a key listed in its place since is refused.
+    fn command(&self) -> (&'static str, Value) {
+        if self.new_key {
+            ("peer_trust_key", json!({ "desktopId": self.desktop_id, "code": self.code }))
+        } else {
+            ("peer_allow", json!({ "desktopId": self.desktop_id, "on": true, "code": self.code }))
+        }
     }
 }
 
@@ -768,8 +825,19 @@ mod tests {
         harness.set_size(fabric_ui::vec2(900.0, 2400.0)).step();
         until(&mut harness, |h| h.query(fabric_ui::Role::Button, "Connect to Studio").is_some()).await;
         harness.get(fabric_ui::Role::Table, "Your computers");
+        // Allowing it shows its key's code first: Cancel allows nothing
+        let code = remote.borrow().peers.as_ref().unwrap()["computers"].as_array().unwrap().iter().find(|c| c["name"] == "Studio").unwrap()["code"].as_str().unwrap().to_string();
+        for go in ["Cancel", "Allow"] {
+            harness.click(fabric_ui::Role::Switch, "Allow Studio to connect to this computer");
+            crate::ui::settle(&mut harness);
+            harness.get(fabric_ui::Role::AlertDialog, "Allow Computer");
+            assert!(harness.tree().dump().contains(&format!("Studio's key code is {code}.")), "{}", harness.tree().dump());
+            assert_eq!(harness.get(fabric_ui::Role::Switch, "Allow Studio to connect to this computer").toggled, Some(false.into()));
+            harness.click(fabric_ui::Role::Button, go);
+            crate::ui::settle(&mut harness);
+            assert!(remote.borrow().checking.is_none());
+        }
         // Allowed, its switch is on and its Sync can be chosen
-        harness.click(fabric_ui::Role::Switch, "Allow Studio to connect to this computer");
         until(&mut harness, |h| h.query(fabric_ui::Role::Switch, "Allow Studio to connect to this computer").is_some_and(|s| s.toggled == Some(true.into()))).await;
         assert!(!harness.get(fabric_ui::Role::Button, "Sync variables with Studio").disabled);
         assert!(harness.get(fabric_ui::Role::Button, "Sync variables with Laptop").disabled, "not allowed");

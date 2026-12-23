@@ -1411,7 +1411,7 @@ pub(crate) async fn plugin_host_action(
             task::spawn_blocking(move || {
                 let (_, repo, _) = project_and_repo(&handle);
                 let repo = repo.ok_or_else(|| String::from("The open project has no git repo."))?;
-                let repository = git2::Repository::open(&repo).map_err(|err| err.to_string())?;
+                let repository = crate::common::open_repo(&repo).map_err(|err| err.to_string())?;
                 crate::services::git_controller::create_branch(&repository, &name, "")
             })
             .await

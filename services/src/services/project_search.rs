@@ -5,6 +5,7 @@
 //!
 //! Every known secret value is masked before anything is searched, so a secret is never found nor shown.
 
+use crate::services::secrets::Masker;
 use crate::app::AppCtx;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +26,8 @@ pub struct Ask {
     /// The page shown, by its id, and the file shown, from the project's folder.
     pub page: Option<String>,
     pub file: Option<String>,
+    /// Who asks, when each search of theirs replaces the one before (empty: none does).
+    pub asker: String,
 }
 
 /// The most matches a search gives in all, and the text kept around each.
@@ -77,11 +80,6 @@ fn line_matches(finder: &regex::Regex, line_no: usize, content: &str, out: &mut 
     }
 }
 
-/// Text with every secret value masked, so a search never finds one.
-fn masked(text: &str, secrets: &[String]) -> String {
-    crate::services::secrets::redact_text(text, secrets)
-}
-
 /// The segment of a page file a line falls in (from 0): the `<!-- segment -->` lines before it, after the front matter.
 pub fn segment_of(text: &str, line: usize) -> usize {
     text.lines()
@@ -101,7 +99,7 @@ thread_local! {
 }
 
 /// A page's group: its title and id, and its matches, each with its segment.
-fn page_group(root: &Path, id: &str, label: Option<&str>, finder: &regex::Regex, secrets: &[String], left: &mut usize) -> Option<Value> {
+fn page_group(root: &Path, id: &str, label: Option<&str>, finder: &regex::Regex, secrets: &Masker, left: &mut usize) -> Option<Value> {
     // (Inside the project once links are followed: a repository can bring its pages folder as a link to anywhere)
     let file = root.join(".taskproxy/pages").join(format!("{id}.md"));
     crate::common::ensure_inside_root(root, &file).ok()?;
@@ -111,9 +109,11 @@ fn page_group(root: &Path, id: &str, label: Option<&str>, finder: &regex::Regex,
     // (Each line's segment counted as the lines go: counted again from the top for each match, a long page of many
     // matches took time by its lines times its matches)
     let mut segment = 0;
+    // (Every secret value masked, so a search never finds one)
+    let secrets = secrets.within(&text);
     for (n, line) in text.lines().enumerate() {
         let start = matches.len();
-        line_matches(finder, n, &masked(line, secrets), &mut matches, left);
+        line_matches(finder, n, &secrets.mask(line), &mut matches, left);
         for m in &mut matches[start..] {
             m["segment"] = json!(segment);
         }
@@ -126,7 +126,7 @@ fn page_group(root: &Path, id: &str, label: Option<&str>, finder: &regex::Regex,
 }
 
 /// A file's group: its path and its matches; none for a file too big, not text, or outside the project.
-fn file_group(root: &Path, path: &str, scope: &str, label: Option<&str>, finder: &regex::Regex, secrets: &[String], left: &mut usize) -> Option<Value> {
+fn file_group(root: &Path, path: &str, scope: &str, label: Option<&str>, finder: &regex::Regex, secrets: &Masker, left: &mut usize) -> Option<Value> {
     let full = crate::common::safe_relative_path(path).ok().map(|p| root.join(p))?;
     crate::common::ensure_inside_root(root, &full).ok()?;
     if std::fs::metadata(&full).ok()?.len() > MOST_FILE {
@@ -134,15 +134,16 @@ fn file_group(root: &Path, path: &str, scope: &str, label: Option<&str>, finder:
     }
     let text = String::from_utf8(std::fs::read(&full).ok()?).ok()?;
     let mut matches = Vec::new();
+    let secrets = secrets.within(&text);
     for (n, line) in text.lines().enumerate() {
-        line_matches(finder, n, &masked(line, secrets), &mut matches, left);
+        line_matches(finder, n, &secrets.mask(line), &mut matches, left);
     }
     (!matches.is_empty()).then(|| json!({ "scope": scope, "label": label.unwrap_or(path), "path": path, "matches": matches }))
 }
 
 /// The changed lines (added or changed, as they are now) of the selected repository's pending changes: one group a
 /// file, each match at its line in the file now.
-fn change_groups(root: &Path, selected: Option<String>, finder: &regex::Regex, secrets: &[String], ask: &Ask, left: &mut usize) -> Vec<Value> {
+fn change_groups(root: &Path, selected: Option<String>, finder: &regex::Regex, secrets: &Masker, ask: &Ask, left: &mut usize) -> Vec<Value> {
     let repos = super::git_controller::find_git_repos(root);
     let Some(repo_rel) = selected.filter(|s| repos.contains(s)).or_else(|| repos.first().cloned()) else { return Vec::new() };
     // (`""`: the project's own repository)
@@ -150,7 +151,7 @@ fn change_groups(root: &Path, selected: Option<String>, finder: &regex::Regex, s
         let Some(path) = crate::common::safe_relative_path(&repo_rel).ok().map(|p| root.join(p)) else { return Vec::new() };
         path
     };
-    let Ok(repo) = git2::Repository::open(&repo_path) else { return Vec::new() };
+    let Ok(repo) = crate::common::open_repo(&repo_path) else { return Vec::new() };
     let head = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
     let mut options = git2::DiffOptions::new();
     options.include_untracked(true).recurse_untracked_dirs(true).show_untracked_content(true);
@@ -172,7 +173,7 @@ fn change_groups(root: &Path, selected: Option<String>, finder: &regex::Regex, s
             }
             let content = String::from_utf8_lossy(line.content());
             let mut found = Vec::new();
-            line_matches(finder, line.new_lineno().map_or(0, |n| n as usize - 1), &masked(content.trim_end_matches(['\n', '\r']), secrets), &mut found, left);
+            line_matches(finder, line.new_lineno().map_or(0, |n| n as usize - 1), &secrets.mask(content.trim_end_matches(['\n', '\r'])), &mut found, left);
             if !found.is_empty() {
                 match by_file.iter_mut().find(|(p, _, _)| *p == path) {
                     Some((_, _, list)) => list.extend(found),
@@ -187,6 +188,13 @@ fn change_groups(root: &Path, selected: Option<String>, finder: &regex::Regex, s
 
 /// Searches the project at `root` as `ask` says: `{groups: [{scope, label, page?, path?, matches}], truncated}`.
 pub fn search(root: &Path, ask: &Ask, selected_repo: Option<String>, secrets: &[String]) -> Result<Value, String> {
+    search_unless(root, ask, selected_repo, secrets, || false)
+}
+
+/// `search`, given up once `stopped`, looked at before each file.
+fn search_unless(root: &Path, ask: &Ask, selected_repo: Option<String>, secrets: &[String], stopped: impl Fn() -> bool) -> Result<Value, String> {
+    let secrets = &Masker::new(secrets);
+    let over = || Err(String::from("A newer search took its place."));
     if ask.text.is_empty() {
         return Ok(json!({ "groups": [], "truncated": false }));
     }
@@ -211,6 +219,9 @@ pub fn search(root: &Path, ask: &Ask, selected_repo: Option<String>, secrets: &[
             .collect();
         ids.sort();
         for id in ids.iter().filter(|id| !(on("page") && Some(id.as_str()) == page_id)) {
+            if stopped() {
+                return over();
+            }
             if let Some(group) = page_group(root, id, None, &finder, secrets, &mut left) {
                 groups.push(group);
             }
@@ -237,6 +248,9 @@ pub fn search(root: &Path, ask: &Ask, selected_repo: Option<String>, secrets: &[
             if left == 0 {
                 break;
             }
+            if stopped() {
+                return over();
+            }
             if let Some(group) = file_group(root, path, "files", None, &finder, secrets, &mut left) {
                 groups.push(group);
             }
@@ -248,12 +262,31 @@ pub fn search(root: &Path, ask: &Ask, selected_repo: Option<String>, secrets: &[
     Ok(json!({ "groups": groups, "truncated": left == 0 }))
 }
 
-/// The open project searched (`project_search`): off the window's thread, every known secret masked first.
+/// The newest search of each asker (`Ask::asker`), by number.
+#[derive(Default)]
+pub struct Searches(std::sync::Mutex<std::collections::HashMap<String, u64>>);
+
+/// Numbers a search of `asker` as its newest: whether another took its place since is then `superseded`.
+fn begin(app: &AppCtx, asker: &str) -> u64 {
+    let Ok(mut all) = app.state::<Searches>().0.lock() else { return 0 };
+    let newest = all.entry(asker.to_string()).or_default();
+    *newest += 1;
+    *newest
+}
+
+fn superseded(app: &AppCtx, asker: &str, number: u64) -> bool {
+    !asker.is_empty() && app.state::<Searches>().0.lock().is_ok_and(|all| all.get(asker).is_some_and(|newest| *newest != number))
+}
+
+/// The open project searched (`project_search`): off the window's thread, every known secret masked first. A search
+/// whose asker has asked again since is given up (2026-12-22: each letter typed left a search of the whole project
+/// going).
 pub async fn project_search(app: AppCtx, ask: Ask) -> Result<Value, String> {
     let root = super::logs::root(&app)?;
     let secrets = crate::services::secrets::known_values_now(&app);
     let selected = app.state::<crate::datatypes::CurrentProject>().lock().ok().and_then(|p| super::git_controller::selected_repo(&p.data));
-    crate::app::spawn_blocking(move || search(&root, &ask, selected, &secrets)).await.map_err(|e| e.to_string())?
+    let number = begin(&app, &ask.asker);
+    crate::app::spawn_blocking(move || search_unless(&root, &ask, selected, &secrets, || superseded(&app, &ask.asker, number))).await.map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

@@ -837,7 +837,7 @@ pub(crate) async fn git_push(
 /// Pushes the repo at `git_path`'s current branch to origin, tracking it there. Git Across Repos pushes each project
 /// with it too.
 pub(crate) fn push_repo(git_path: &Path, token: impl Fn() -> Option<Pat>) -> Result<String, String> {
-    let repository = Repository::open(git_path).map_err(|e| e.to_string())?;
+    let repository = crate::common::open_repo(git_path).map_err(|e| e.to_string())?;
     let mut remote = repository
         .find_remote("origin")
         .map_err(|e| e.to_string())?;
@@ -872,7 +872,7 @@ pub(crate) const NO_UPSTREAM: &str = "No remote tracking branch set. Skipping pu
 /// Pulls the branch the repo at `git_path` has checked out from the branch it tracks. Git Across Repos pulls each
 /// project with it too.
 pub(crate) fn pull_repo(git_path: &Path, token: impl Fn() -> Option<Pat>) -> Result<String, String> {
-    let repository = Repository::open(git_path).map_err(|e| e.to_string())?;
+    let repository = crate::common::open_repo(git_path).map_err(|e| e.to_string())?;
     let head = repository.head().map_err(|e| e.to_string())?;
     let branch_name = head.shorthand().map_err(|_| "Invalid branch name")?;
     // The branch it tracks, wherever that is, as Git would pull: not always origin's branch of the same name.
@@ -890,7 +890,7 @@ pub(crate) async fn git_pull_overwrite(
     let git_path = get_repo_path(&state, &repo)?;
     let app_handle_clone = app_handle.clone();
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         let head = repository.head().map_err(|e| e.to_string())?;
         let branch_name = head.shorthand().map_err(|_| "Invalid branch name")?;
         let Some(tracking) = fetch_upstream(&repository, branch_name, || {
@@ -954,7 +954,7 @@ pub(crate) async fn git_commit(
 ) -> Result<String, String> {
     let git_path = get_project_repo_path(&state, &projects, project.as_deref(), &repo)?;
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         commit_files(&repository, &git_path, &files, &message)
     })
     .await;
@@ -1097,7 +1097,7 @@ pub(crate) async fn get_git_changes(
 ) -> Result<Vec<String>, String> {
     let git_path = get_project_repo_path(&state, &projects, project.as_deref(), &path)?;
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         collect_changes(&repository)
     })
     .await;
@@ -1275,7 +1275,7 @@ fn fetch_project_repos(root: &Path, token: impl Fn() -> Option<Pat>) -> usize {
     find_git_repos(root)
         .into_iter()
         .filter(|repo| {
-            let Ok(repository) = Repository::open(root.join(repo)) else {
+            let Ok(repository) = crate::common::open_repo(root.join(repo)) else {
                 return false;
             };
             fetch_remotes(&repository, &token).is_ok()
@@ -1340,7 +1340,7 @@ pub(crate) fn repo_git_status(
     repo: &str,
     ignored: &std::collections::HashSet<String>,
 ) -> Option<ProjectGitStatus> {
-    let repository = Repository::open(root.join(repo)).ok()?;
+    let repository = crate::common::open_repo(root.join(repo)).ok()?;
     let changes = collect_changes(&repository).ok()?;
     let count = changes
         .iter()
@@ -1433,7 +1433,7 @@ pub(crate) async fn get_git_change_stats(
 ) -> Result<Vec<GitFileLineStats>, String> {
     let git_path = get_project_repo_path(&state, &projects, project.as_deref(), &repo)?;
     task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         change_line_stats(&repository)
     })
     .await
@@ -1519,7 +1519,7 @@ pub(crate) async fn get_git_file_diff(
     let git_path = get_project_repo_path(&state, &projects, project.as_deref(), &repo)?;
     safe_relative_path(&file)?;
     task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         file_diff(&repository, &file)
     })
     .await
@@ -1571,7 +1571,7 @@ pub(crate) async fn get_git_branches(
 ) -> Result<GitBranchInfo, String> {
     let git_path = get_repo_path(&state, &repo)?;
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         list_branches(&repository)
     })
     .await;
@@ -1622,7 +1622,7 @@ pub(crate) async fn git_switch_branch(
 ) -> Result<String, String> {
     let git_path = get_repo_path(&state, &repo)?;
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         switch_branch(&repository, &branch)
     })
     .await;
@@ -1637,7 +1637,7 @@ pub(crate) async fn git_create_branch(
 ) -> Result<String, String> {
     let git_path = get_repo_path(&state, &repo)?;
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         create_branch(&repository, &branch, &base_branch)
     })
     .await;
@@ -1717,7 +1717,7 @@ pub(crate) async fn git_delete_branch(
     let git_path = get_repo_path(&state, &repo)?;
     let app_handle_clone = app_handle.clone();
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         if let Ok(mut local_branch) = repository.find_branch(&branch, git2::BranchType::Local) {
             // As `git branch -d` does: commits nothing else has would be lost, so it is said first.
             if !force.unwrap_or(false) {
@@ -1768,7 +1768,7 @@ pub(crate) async fn git_merge_branch(
 ) -> Result<String, String> {
     let git_path = get_repo_path(&state, &repo)?;
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         merge_branch_into_head(&repository, &branch)
     })
     .await;
@@ -1782,7 +1782,7 @@ pub(crate) async fn get_git_remote_status(
 ) -> Result<GitRemoteStatus, String> {
     let git_path = get_repo_path(&state, &repo)?;
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         remote_status(&repository)
     })
     .await;
@@ -1841,7 +1841,7 @@ pub(crate) async fn git_fetch(
     let git_path = get_repo_path(&state, &repo)?;
     let app_handle_clone = app_handle.clone();
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         fetch_remotes(&repository, || get_git_credentials(&app_handle_clone))?;
         Ok(String::from("Fetch successful. Remote data is up to date."))
     })
@@ -1883,7 +1883,7 @@ pub(crate) async fn git_stash(
 ) -> Result<String, String> {
     let git_path = get_repo_path(&state, &repo)?;
     let result = task::spawn_blocking(move || {
-        let mut repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let mut repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         stash_changes(&mut repository, &message)
     })
     .await;
@@ -1893,7 +1893,7 @@ pub(crate) async fn git_stash(
 pub(crate) async fn git_stash_pop(repo: String, state: &CurrentProject) -> Result<String, String> {
     let git_path = get_repo_path(&state, &repo)?;
     let result = task::spawn_blocking(move || {
-        let mut repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let mut repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         pop_stash(&mut repository)
     })
     .await;
@@ -1908,7 +1908,7 @@ pub(crate) async fn git_restore_file(
     let git_path = get_repo_path(&state, &repo)?;
     safe_relative_path(&file)?;
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         restore_file(&repository, &file)
     })
     .await;
@@ -1922,7 +1922,7 @@ pub(crate) async fn git_delete_file(
 ) -> Result<String, String> {
     let git_path = get_repo_path(&state, &repo)?;
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         delete_file(&repository, &git_path, &file)
     })
     .await;
@@ -1959,7 +1959,7 @@ pub(crate) async fn git_restore_all(
     let git_path = get_repo_path(&state, &repo)?;
     let kept = kept.unwrap_or_default();
     let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&git_path).map_err(|e| e.to_string())?;
         restore_all(&repository, &git_path, &kept)
     })
     .await;
@@ -2207,7 +2207,7 @@ pub(crate) fn check_ignored(git_path: &Path, path: &str) -> Result<IgnoreCheck, 
     if targets_git_dir(&relative) {
         return Err(format!("{} is inside a .git folder.", path));
     }
-    let repository = Repository::open(git_path).map_err(|e| e.to_string())?;
+    let repository = crate::common::open_repo(git_path).map_err(|e| e.to_string())?;
     let ignored = repository
         .is_path_ignored(&relative)
         .map_err(|e| e.to_string())?;

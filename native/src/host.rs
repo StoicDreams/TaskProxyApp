@@ -26,7 +26,11 @@ impl NativeHost {
 }
 
 impl Host for NativeHost {
-    fn emit(&self, _event: &str, _payload: &Value, _except: Option<&str>) {
+    fn emit(&self, event: &str, _payload: &Value, _except: Option<&str>) {
+        // (These come many times a second, and only the screen showing them changes: it listens, and draws itself)
+        if matches!(event, "terminal-data" | "ai-chat-delta") {
+            return;
+        }
         // (The native screens hear events through `events::listen`.) What they show may have changed: a project
         // opened, or its pages saved.
         self.send(UiMessage::Redraw);
@@ -157,7 +161,7 @@ impl Host for NativeHost {
     }
 
     fn exit(&self, code: i32) {
-        std::process::exit(code);
+        taskproxy::lifecycle::end_process(code);
     }
 }
 
@@ -335,6 +339,9 @@ mod tests {
         host.ui.set(sent.clone()).ok().unwrap();
         host.emit("run-changed", &serde_json::json!({ "id": "a'b" }), None);
         host.emit("data-changed", &serde_json::json!(1), Some(WINDOW));
+        // (What comes many times a second is drawn by the screen showing it, not by all of them)
+        host.emit("terminal-data", &serde_json::json!({}), None);
+        host.emit("ai-chat-delta", &serde_json::json!({}), None);
         assert_eq!(*sent.0.lock().unwrap(), vec![UiMessage::Redraw, UiMessage::Redraw]);
     }
 

@@ -462,12 +462,14 @@ impl PathPicker {
             mark: shown.marks.get(&entry.path).copied(),
             unsaved: false,
         };
-        let response = ui.push_id(("entry", entry.path.as_str()), |ui| crate::widgets::tree_row(ui, &row));
-        if response.has_focus {
+        let wanted = row.chosen || shown.reveal.as_deref() == Some(entry.path.as_str());
+        let (id, drawn) = crate::widgets::tree_row_near(ui, ("entry", entry.path.as_str()), wanted, |ui| crate::widgets::tree_row(ui, &row));
+        if drawn.as_ref().is_some_and(|r| r.has_focus) {
             shown.focus = Some(shown.rows.len());
         }
-        shown.rows.push(TreeKeyRow { path: entry.path.clone(), id: response.id, dir: entry.folder && !found, open, depth });
+        shown.rows.push(TreeKeyRow { path: entry.path.clone(), id, dir: entry.folder && !found, open, depth });
         shown.entries.push(entry.clone());
+        let Some(response) = drawn else { return };
         if shown.reveal.as_deref() == Some(entry.path.as_str()) {
             ui.scroll_to_rect(response.rect);
             shown.reveal = None;

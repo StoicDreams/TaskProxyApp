@@ -956,13 +956,18 @@ impl Run {
     /// Takes `bytes` read at `from` into entries: whole lines only, an entry ended when the next starts.
     fn take(&self, parser: &mut Parser, names: &mut HashMap<String, Arc<str>>, from: u64, bytes: &[u8], out: &mut Vec<Entry>) {
         let mut at = from - parser.partial.len() as u64;
-        parser.partial.extend_from_slice(bytes);
+        // (Gone through from `done` on and let go once at the end: let go line by line, all that's left was moved down for
+        // each line of it)
+        let mut partial = std::mem::take(&mut parser.partial);
+        partial.extend_from_slice(bytes);
+        let mut done = 0;
         loop {
-            let newline = parser.partial.iter().position(|b| *b == b'\n');
+            let rest = &partial[done..];
+            let newline = rest.iter().position(|b| *b == b'\n');
             if parser.cutting {
                 // (The rest of a line too long to keep, let go: a file writing no line ends never fills memory)
-                let end = newline.map_or(parser.partial.len(), |end| end + 1);
-                parser.partial.drain(..end);
+                let end = newline.map_or(rest.len(), |end| end + 1);
+                done += end;
                 at += end as u64;
                 parser.cutting = newline.is_none();
                 if parser.cutting {
@@ -972,14 +977,15 @@ impl Run {
             }
             let end = match newline {
                 Some(end) => end,
-                None if parser.partial.len() > MOST_ENTRY => {
+                None if rest.len() > MOST_ENTRY => {
                     parser.cutting = true;
-                    parser.partial.len() - 1
+                    rest.len() - 1
                 }
                 None => break,
             };
-            let raw: Vec<u8> = parser.partial.drain(..=end).collect();
-            let line = String::from_utf8_lossy(&raw);
+            let raw = &rest[..=end];
+            done += raw.len();
+            let line = String::from_utf8_lossy(raw);
             let line = line.trim_end_matches(['\r', '\n']);
             let starts_at = at;
             at += raw.len() as u64;
@@ -1000,6 +1006,8 @@ impl Run {
                 parser.pending.push_str(line);
             }
         }
+        partial.drain(..done);
+        parser.partial = partial;
         if !bytes.is_empty() {
             parser.grew = Instant::now();
         }
@@ -1025,6 +1033,9 @@ impl Run {
         let mut state = self.load();
         let path = logs::local_path(&self.root, self.home.as_deref(), &self.source.path);
         let mut parsers: HashMap<String, (Parser, u64)> = HashMap::new();
+        // Each file's size and time when last looked at: with both as they were it's the same file, its start not read
+        // again (every file's was, twice a second)
+        let mut looked: HashMap<String, (u64, std::time::SystemTime)> = HashMap::new();
         let mut names = HashMap::new();
         while !self.stopped() {
             let files = match self.source.kind {
@@ -1040,9 +1051,16 @@ impl Run {
             let mut out = Vec::new();
             for file in &files {
                 let key = file.to_string_lossy().to_string();
-                let len = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+                let meta = std::fs::metadata(file).ok();
+                let len = meta.as_ref().map_or(0, |m| m.len());
+                let now = meta.and_then(|m| Some((m.len(), m.modified().ok()?)));
+                let unchanged = now.is_some() && looked.get(&key).copied() == now;
+                match now {
+                    Some(now) => looked.insert(key.clone(), now),
+                    None => looked.remove(&key),
+                };
                 let same = |s: &FileState| len >= s.offset && head(file, s.head_len).is_some_and(|h| h == s.head);
-                let mut fs = match old.get(&key).filter(|s| same(s)) {
+                let mut fs = match old.get(&key).filter(|s| unchanged || same(s)) {
                     Some(s) => s.clone(),
                     None => {
                         // (Read again from its start, unless it's a file read before under another name)
@@ -1075,6 +1093,7 @@ impl Run {
                 state.files.insert(key, fs);
             }
             parsers.retain(|k, _| state.files.contains_key(k));
+            looked.retain(|k, _| state.files.contains_key(k));
             let changed = !out.is_empty() || state.files != old;
             self.keep(out, changed.then_some(&state));
             let count = self.index.entries.read().map(|e| e.len()).unwrap_or(0);

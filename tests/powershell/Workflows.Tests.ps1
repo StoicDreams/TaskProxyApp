@@ -17,6 +17,13 @@ Describe 'deploy.yml' {
         @([regex]::Matches($workflow, '(?m)^ +[a-z-]+: write\b')).Count | Should -Be 0
     }
 
+    It 'runs actions of others only by their commit' {
+        # (A tag can be moved to other code, which would then run with the release's keys and the upload's password)
+        $used = @([regex]::Matches($workflow, '(?m)\buses: ([^\s@]+)@(\S+)') | Where-Object { $_.Groups[1].Value -notlike 'actions/*' })
+        $used | Should -Not -BeNullOrEmpty
+        foreach ($action in $used) { $action.Groups[2].Value | Should -Match '^[0-9a-f]{40}$' -Because "$($action.Groups[1].Value) is another's" }
+    }
+
     It 'builds, signs and publishes a platform only after every test job passes' {
         # (The builds sign and notarize what they build, which nothing is unless every test passed)
         $jobs = [ordered]@{}

@@ -93,6 +93,25 @@ impl Maintenance {
         self.call(app, wake, name, args, move |result| Incoming::Done(repo, result, rewrites));
     }
 
+    /// Trusts the open project, then compacts it.
+    fn trust_and_compact(&mut self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, repo: &str) {
+        self.started();
+        self.note = Some((String::from("Working… a large repository can take a while."), "info"));
+        let path = taskproxy::shell_view::open_project_path(app).unwrap_or_default();
+        let (app, inbox, wake, repo) = (app.clone(), self.inbox.clone(), wake.clone(), repo.to_string());
+        taskproxy::app::spawn(async move {
+            let call = async |name: &str, args: Value| taskproxy::commands::from_window(&app, crate::host::WINDOW, name, Args::new(args)?).await;
+            let result = match call("trust_project", json!({ "path": path, "screen": "native-git" })).await {
+                Ok(_) => call("git_compact", json!({ "repo": repo })).await,
+                Err(err) => Err(err),
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Done(repo, result, false));
+            }
+            wake();
+        });
+    }
+
     fn started(&mut self) {
         self.working += 1;
         self.busy = true;
@@ -220,9 +239,11 @@ impl Maintenance {
         let Some(asking) = self.asking else { return };
         let mut open = true;
         let chosen: Vec<String> = self.chosen.iter().cloned().collect();
+        let trusted = taskproxy::shell_view::open_project_trusted(app);
         let (title, text, act) = match asking {
             Asking::Remove => ("Remove from History", format!("Take {} out of every commit of every local branch and tag? Their files stay on disk, untracked. This rewrites history.", chosen.join(", ")), "Remove"),
             Asking::Squash => ("Start History Again", String::from("Make the branch checked out one commit holding its files now? Its history before is let go once compacted. This rewrites history."), "Start Again"),
+            Asking::Compact if !trusted => ("Compact Repository", String::from("Let go of everything no branch or tag refers to any more? What was rewritten can't be put back after this. This runs git, which starts any program this repository's settings name, with everything your user account can do. Only continue if you trust this project."), "Trust Project & Compact"),
             Asking::Compact => ("Compact Repository", String::from("Let go of everything no branch or tag refers to any more? What was rewritten can't be put back after this."), "Compact"),
             Asking::Push => ("Force Push", String::from(FORCE_PUSH_ASKED), "Force Push"),
         };
@@ -231,6 +252,7 @@ impl Maintenance {
                 match asking {
                     Asking::Remove => self.run(app, wake, repo, "git_remove_from_history", json!({ "repo": repo, "paths": chosen }), true),
                     Asking::Squash => self.run(app, wake, repo, "git_squash_history", json!({ "repo": repo, "message": self.message }), true),
+                    Asking::Compact if !trusted => self.trust_and_compact(app, wake, repo),
                     Asking::Compact => self.run(app, wake, repo, "git_compact", json!({ "repo": repo }), false),
                     Asking::Push => self.run(app, wake, repo, "git_force_push", json!({ "repo": repo }), false),
                 }
@@ -275,6 +297,32 @@ mod tests {
         h.step();
         assert!(tab.borrow().chosen.is_empty(), "let go in another repository");
         assert!(h.query(Role::AlertDialog, "Remove from History").is_none(), "nothing asked about in another repository");
+    }
+
+    /// Compacting in a project not trusted says so and asks to trust it: only that button trusts it, then compacts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_in_a_project_not_trusted_asks_to_trust_it_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shop");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Shop", "path": path } })).unwrap()).await.unwrap();
+        let tab = std::rc::Rc::new(std::cell::RefCell::new(Maintenance::default()));
+        let (drawn, drawn_app) = (tab.clone(), app.clone());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui, &drawn_app, &wake, &path));
+        h.set_size(fabric_ui::vec2(1200.0, 1200.0)).steps(2);
+        tab.borrow_mut().asking = Some(Asking::Compact);
+        h.steps(2);
+        assert!(h.query(Role::Button, "Compact").is_none(), "{}", h.tree().dump());
+        h.click(Role::Button, "Cancel").step();
+        assert!(!taskproxy::shell_view::open_project_trusted(&app));
+        tab.borrow_mut().asking = Some(Asking::Compact);
+        h.steps(2);
+        h.click(Role::Button, "Trust Project & Compact").step();
+        crate::ui::settled(&mut h).await;
+        assert!(taskproxy::shell_view::open_project_trusted(&app));
     }
 
     /// A rewrite running in one repository while another was chosen: the other's list being read set the tab idle

@@ -209,6 +209,12 @@ struct Included {
     busy: bool,
 }
 
+/// A file included, as it's shown.
+fn read_included(app: &AppCtx, path: &str) -> Result<String, String> {
+    let bytes = taskproxy::shell_view::project_file_bytes(app, path, MOST_INCLUDED)?;
+    String::from_utf8(bytes).map(|text| text.replace('\r', "")).map_err(|_| String::from("It isn't text."))
+}
+
 /// How often a file included is looked at for a change, while the page shows it.
 const CHECK_INCLUDED: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -382,9 +388,14 @@ impl PageMedia {
             Some(_) => {}
         }
         ui.ctx().request_repaint_after(CHECK_INCLUDED.as_secs_f64());
-        match self.includes.get(&path).and_then(|i| i.text.as_ref()) {
+        let mut ticked = None;
+        let link = match self.includes.get(&path).and_then(|i| i.text.as_ref()) {
             // (Drawn from what's kept, never a copy of it each frame: a file included can be a megabyte)
-            Some(Ok(text)) => crate::webui_md::prose_ui(ui, &format!("{key}#{path}"), text, crate::webui_md::Reading::WEB),
+            Some(Ok(text)) => {
+                let (link, task) = crate::webui_md::with_tasks(|| crate::webui_md::prose_ui(ui, &format!("{key}#{path}"), text, crate::webui_md::Reading::WEB));
+                ticked = task;
+                link
+            }
             Some(Err(err)) => {
                 crate::widgets::alert(ui, &format!("{path} can't be included: {err}"), "warning", false);
                 None
@@ -393,7 +404,46 @@ impl PageMedia {
                 ui.weak(&format!("Reading {path}…"));
                 None
             }
+        };
+        if let Some(ticked) = ticked {
+            self.tick_include(path, ticked.task);
         }
+        link
+    }
+
+    /// Ticks (or unticks) task number `task` of the file included, in the file itself: shown at once, and read again
+    /// when it can't be written. A file changed since it was shown isn't written: it's shown as it is now.
+    fn tick_include(&mut self, path: String, task: usize) {
+        use taskproxy::services::whole_files;
+        let Some(included) = self.includes.get_mut(&path) else { return };
+        let Some(Ok(shown)) = included.text.clone() else { return };
+        let Some(now) = crate::webui_md::toggle_prose_task(&shown, task, crate::webui_md::Reading::WEB) else { return };
+        included.text = Some(Ok(now));
+        // (Not looked at until it's written: it would show as it was)
+        included.busy = true;
+        let (app, inbox, wake, notes) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.copy_notes.clone());
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let write = async {
+                let bytes = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_INCLUDED)?;
+                let base = whole_files::hash_of(&bytes);
+                let text = String::from_utf8(bytes).map_err(|_| String::from("It isn't text."))?;
+                if text.replace('\r', "") != shown {
+                    return Err(format!("{path} changed since it was shown, so the box wasn't changed. It's shown as it is now."));
+                }
+                // (In the file's own text, its line endings kept)
+                let read = |text: &str| crate::webui_md::prose_tasks(&text.replace('\r', ""), crate::webui_md::Reading::WEB);
+                let contents = fabric_ui::widgets::toggle_task_read(&text, task, read).ok_or_else(|| format!("The box couldn't be found in {path}."))?;
+                let args = taskproxy::commands::Args::new(serde_json::json!({ "filePath": path, "contents": contents, "base": base }))?;
+                taskproxy::commands::from_window(&app, crate::host::WINDOW, "save_project_file", args).await.map_err(|err| format!("{path} couldn't be saved: {err}"))
+            };
+            if let (Err(err), Ok(mut notes)) = (write.await, notes.lock()) {
+                notes.push(err);
+            }
+            // (Read as it is now, written or not)
+            let stamp = taskproxy::shell_view::project_file_stamp(&app, &path).ok();
+            let result = read_included(&app, &path);
+            PageMedia::push(&inbox, &wake, Loaded::Include(path, result, stamp));
+        });
     }
 
     /// Reads a file included, off the window's thread: its size and last change first, so a change made while it's
@@ -405,9 +455,7 @@ impl PageMedia {
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         taskproxy::app::spawn_blocking(move || {
             let stamp = taskproxy::shell_view::project_file_stamp(&app, &path).ok();
-            let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_INCLUDED)
-                .and_then(|bytes| String::from_utf8(bytes).map_err(|_| String::from("It isn't text.")))
-                .map(|text| text.replace('\r', ""));
+            let result = read_included(&app, &path);
             PageMedia::push(&inbox, &wake, Loaded::Include(path, result, stamp));
         });
     }
@@ -954,6 +1002,24 @@ thread_local! {
     static SHOWN: std::cell::RefCell<Option<(String, PageMedia)>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The prose in `found`.
+fn prose_of(found: &[Piece]) -> impl Iterator<Item = &str> {
+    found.iter().filter_map(|piece| match piece {
+        Piece::Prose(prose) => Some(prose.as_str()),
+        Piece::Media(_) => None,
+    })
+}
+
+/// `text`, markdown `markdown_ui` draws, with its task number `task` (`webui_md::with_tasks`) ticked or unticked.
+pub fn toggle_task(text: &str, task: usize) -> Option<String> {
+    fabric_ui::widgets::toggle_task_read(text, task, tasks)
+}
+
+/// Whether each task in `text` is done, in order, as `markdown_ui` numbers them.
+pub fn tasks(text: &str) -> Vec<bool> {
+    prose_of(&pieces(text)).flat_map(|prose| crate::webui_md::markdown_tasks(prose, crate::webui_md::Reading::WEB)).collect()
+}
+
 /// Markdown outside a page drawn as `webui_md::markdown_ui` draws it, with its pictures and videos on lines of their
 /// own shown and played as a page's are (files dropped into a task's fields, `.taskproxy/files`): a link clicked, or
 /// `/files` when Open in Files was pressed for a file it can't show (opened there).
@@ -963,7 +1029,8 @@ pub fn markdown_ui(ui: &mut Ui, app: &AppCtx, text: &str) -> Option<String> {
         return crate::webui_md::markdown_ui(ui, text);
     }
     let project = taskproxy::shell_view::open_project(app).map(|p| p.path).unwrap_or_default();
-    SHOWN.with(|shown| {
+    let count = |prose: &str| crate::webui_md::markdown_tasks(prose, crate::webui_md::Reading::WEB).len();
+    crate::webui_md::with_tasks_of(text, prose_of(&found), count, || SHOWN.with(|shown| {
         let mut shown = shown.borrow_mut();
         if shown.as_ref().is_none_or(|(p, _)| *p != project) {
             if let Some((_, mut was)) = shown.take() {
@@ -995,7 +1062,7 @@ pub fn markdown_ui(ui: &mut Ui, app: &AppCtx, text: &str) -> Option<String> {
             link = Some(String::from("/files"));
         }
         link
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -1259,6 +1326,74 @@ mod tests {
         .unwrap_or_else(|_| panic!("read again once changed: {}", h.tree().dump()));
         let tree = h.tree().dump();
         assert!(tree.contains("Run the benchmarks again.") && !tree.contains("Shared Steps"), "{tree}");
+    }
+
+    /// A task ticked in a file a page includes is ticked in that file, its line endings kept, each of two ticked at
+    /// once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_ticked_in_an_included_file_is_written_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        let file = root.join("docs/steps.md");
+        std::fs::write(&file, "- [ ] One\r\n- [x] Two\r\n").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let media = std::rc::Rc::new(std::cell::RefCell::new(PageMedia::new(app, Arc::new(|| {}))));
+        let drawn = media.clone();
+        let mut h = Harness::new(move |ui| {
+            let mut m = drawn.borrow_mut();
+            m.tick(ui);
+            m.include_ui(ui, "src: ../../docs/steps.md", "a");
+        });
+        h.set_size(vec2(900.0, 600.0)).step();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while h.query(Role::CheckBox, "Two").is_none() {
+                h.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("included: {}", h.tree().dump()));
+        h.click(Role::CheckBox, "One").step();
+        h.click(Role::CheckBox, "Two").step();
+        assert_eq!(h.query(Role::CheckBox, "One").unwrap().toggled, Some(true.into()), "shown at once");
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while std::fs::read_to_string(&file).unwrap() != "- [x] One\r\n- [ ] Two\r\n" {
+                h.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("written: {:?}, {:?}", std::fs::read_to_string(&file), media.borrow().note));
+    }
+
+    /// Tasks around a picture are numbered through the whole text, and ticked where they're written.
+    #[test]
+    fn tasks_around_pictures_are_numbered_through_the_text() {
+        let text = "- [ ] One\n\n![A](.taskproxy/files/a.png)\n\n- [x] Two";
+        assert_eq!(pieces(text).len(), 3);
+        assert_eq!(tasks(text), vec![false, true]);
+        assert_eq!(toggle_task(text, 1), Some(text.replace("[x]", "[ ]")));
+        let found = pieces(text);
+        let mut h = Harness::new_state(
+            move |ui, seen: &mut Vec<usize>| {
+                let count = |prose: &str| crate::webui_md::markdown_tasks(prose, crate::webui_md::Reading::WEB).len();
+                let (_, ticked) = crate::webui_md::with_tasks(|| {
+                    crate::webui_md::with_tasks_of(text, prose_of(&found), count, || {
+                        for prose in prose_of(&found) {
+                            crate::webui_md::markdown_ui(ui, prose);
+                        }
+                    })
+                });
+                seen.extend(ticked.map(|t| t.task));
+            },
+            Vec::new(),
+        );
+        h.step();
+        h.click(Role::CheckBox, "Two").step();
+        assert_eq!(h.state(), &vec![1]);
     }
 
     /// A project's video with a poster from the web shows no poster while the project doesn't load from the web, and

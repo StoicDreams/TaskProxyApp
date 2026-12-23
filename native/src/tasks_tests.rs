@@ -269,6 +269,37 @@ async fn pages_are_imported_after_a_preview() {
     assert!(root.join(format!(".taskproxy/pages/{TASKS}.md")).exists(), "the pages are kept");
 }
 
+/// A task's box in an item's details is ticked by a click, in the field that holds it, and saved at once: two in a row
+/// both, with nothing left to save. With an edit not saved yet, it's one more change of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_box_clicked_in_an_items_details_is_ticked_in_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = project(dir.path()).await;
+    let ours = under_a_problem(&app, "Ours").await;
+    let item = call(&app, "tasks_new", json!({ "kind": "solution", "name": "Mine", "filter": ours })).await;
+    let id = item["id"].as_str().unwrap().to_string();
+    let fields = json!([{ "name": "Summary", "value": "- [ ] One\n- [ ] Two" }, { "name": "Testing", "value": "- [x] Three" }]);
+    call(&app, "tasks_save", json!({ "scope": "project", "item": { "id": id, "fields": fields }, "base": item["version"] })).await;
+    let file = root.join(format!(".taskproxy/data/solution-{id}.md"));
+    let (mut h, page) = harness(&app);
+    show(&mut h, "Solutions");
+    until(&mut h, &page, "listed", &|h, _| row(h, "Solution Mine"));
+    h.click(Role::ToggleButton, "Solution Mine").step();
+    until(&mut h, &page, "its details", &|h, _| h.query(Role::CheckBox, "Three").is_some());
+    h.click(Role::CheckBox, "Two").step();
+    h.click(Role::CheckBox, "Three").step();
+    assert!(h.query(Role::Button, "Save Item").is_none(), "{}", h.tree().dump());
+    until(&mut h, &page, "saved", &|_, page| !page.saving && page.draft.as_ref().is_some_and(|d| !d.changed()));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("- [ ] One\n- [x] Two") && text.contains("- [ ] Three"), "{text}");
+    page.borrow_mut().draft.as_mut().unwrap().fields.insert(String::from("Testing"), String::from("- [ ] Three, edited"));
+    h.step();
+    h.click(Role::CheckBox, "One").step();
+    h.get(Role::Button, "Save Item");
+    assert_eq!(page.borrow().draft.as_ref().unwrap().fields["Summary"], "- [x] One\n- [x] Two");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "saved with Save Item");
+}
+
 /// An item edited while its file changed on disk shows both when saved; Keep Mine saves the edit over it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_changed_on_disk_while_edited_is_shown_as_a_conflict() {
@@ -540,7 +571,7 @@ fn every_projects_answer_for_toggles_since_changed_is_left() {
     assert!(page.all.is_none(), "the older answer is left");
     page.inbox.lock().unwrap().push(Incoming::All(2, Ok(json!({ "projects": [] }))));
     page.receive();
-    assert_eq!(page.all, Some(Ok(json!({ "projects": [] }))));
+    assert_eq!(page.all, Some(Ok(json!({ "projects": [] }).into())));
 }
 
 /// The list read again after a change (the same scope and toggles, so the same key) takes only the last read's answer:
@@ -568,7 +599,7 @@ fn an_older_lists_answer_landing_last_is_left() {
     page.inbox.lock().unwrap().push(Incoming::Listed(second, Ok(json!({ "items": [{ "id": "new" }] }))));
     page.inbox.lock().unwrap().push(Incoming::Listed(first, Ok(json!({ "items": [] }))));
     page.receive();
-    assert_eq!(page.list, Some(Ok(json!({ "items": [{ "id": "new" }] }))), "the newer answer stays");
+    assert_eq!(page.list, Some(Ok(json!({ "items": [{ "id": "new" }] }).into())), "the newer answer stays");
 }
 
 /// Answers keep landing while the list, an item and the stories are asked for again and again, as a stream of changes
@@ -602,13 +633,13 @@ fn answers_keep_landing_while_asks_keep_coming() {
     page.inbox.lock().unwrap().push(Incoming::Stories(first_round, Ok(json!({ "stories": [] }))));
     page.receive();
     assert_eq!(page.item.clone().and_then(Result::ok).map(|i| i["title"].clone()), Some(json!("One")), "the item taken");
-    assert_eq!(page.list, Some(Ok(json!({ "items": [{ "id": "t1" }] }))), "the list taken");
-    assert_eq!(page.stories, Some(Ok(json!({ "stories": [] }))), "the stories taken");
+    assert_eq!(page.list, Some(Ok(json!({ "items": [{ "id": "t1" }] }).into())), "the list taken");
+    assert_eq!(page.stories, Some(Ok(json!({ "stories": [] }).into())), "the stories taken");
     // And a newer one after it, but not an older one after that
     page.inbox.lock().unwrap().push(Incoming::Listed(last_round - 1, Ok(json!({ "items": [] }))));
     page.inbox.lock().unwrap().push(Incoming::Listed(first_round - 1, Ok(json!({ "items": [{ "id": "old" }] }))));
     page.receive();
-    assert_eq!(page.list, Some(Ok(json!({ "items": [] }))));
+    assert_eq!(page.list, Some(Ok(json!({ "items": [] }).into())));
 }
 
 /// An item read before it was saved, answering after the save, doesn't rebuild its edit from the item as it was
@@ -757,8 +788,8 @@ fn another_scope_shows_none_of_the_scope_befores_items() {
     let dir = tempfile::tempdir().unwrap();
     let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
     let mut page = TasksPage::new(app, Arc::new(|| {}));
-    page.list = Some(Ok(json!({ "items": [{ "id": "project-item" }] })));
-    page.stories = Some(Ok(json!([{ "id": "project-story" }])));
+    page.list = Some(Ok(json!({ "items": [{ "id": "project-item" }] }).into()));
+    page.stories = Some(Ok(json!([{ "id": "project-story" }]).into()));
     page.set_scope(1);
     assert_eq!(page.scope, 1);
     assert!(page.list.is_none() && page.stories.is_none(), "{:?}", page.list);
@@ -816,4 +847,23 @@ async fn the_screen_explains_the_flow_and_folds_it_away() {
     h.click(Role::Button, HOW_TITLE).step();
     h.step();
     assert!(!says(&h, "Define the problem."), "folded: {}", h.tree().dump());
+}
+
+/// Of a long list, only the items near what's in view are drawn, and the one chosen wherever it is.
+#[test]
+fn only_the_items_near_the_view_are_drawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let items: Vec<Value> = (0..2000).map(|n| json!({ "id": format!("i{n}"), "name": format!("Item {n}"), "kind": "problem", "kindLabel": "Problem" })).collect();
+    let page = Rc::new(RefCell::new(TasksPage::new(app, Arc::new(|| {}))));
+    page.borrow_mut().chosen = Some(String::from("i1500"));
+    let drawn = page.clone();
+    let mut h = Harness::new(move |ui| {
+        ui.scroll_area("list", 600.0, |ui| drawn.borrow_mut().list_ui(ui, &items));
+    });
+    // (Each is measured the first time)
+    h.set_size(vec2(500.0, 600.0)).steps(3);
+    let tree = h.tree().dump();
+    assert!(tree.contains("Problem Item 3\"") && tree.contains("Problem Item 1500\""), "{tree}");
+    assert!(tree.matches("Problem Item ").count() < 100, "{}", tree.matches("Problem Item ").count());
 }

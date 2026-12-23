@@ -277,6 +277,7 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(crate::services::embeddings::EmbeddingsState::default())
         .manage(crate::services::terminal_controller::TerminalManager::default())
         .manage(crate::services::runs::Runs::default())
+        .manage(crate::services::project_search::Searches::default())
         .manage(crate::services::commit_queue::CommitQueue::default())
         .manage(crate::services::across_repos::Batches::default())
         .manage(crate::services::lsp::LspState::default())

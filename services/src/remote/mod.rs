@@ -62,6 +62,9 @@ pub(crate) const MOST_RUNNING: usize = 256;
 /// is sent while it keeps asking would otherwise have every answer kept in memory without end.
 pub(crate) const MOST_REPLIES_WAITING: usize = 64 * 1024 * 1024;
 
+/// How many connections one browser or computer may have open at once.
+pub(crate) const MOST_CONNECTIONS: usize = 16;
+
 /// A message waiting to be sent to a connection, and about how many bytes it counts for, as an event or as a reply.
 struct Queued {
     message: DesktopMessage,
@@ -95,6 +98,11 @@ impl Outgoing {
     pub(crate) async fn recv(&mut self) -> Option<DesktopMessage> {
         let next = self.receiver.recv().await?;
         Some(self.took(next))
+    }
+
+    /// Whether the connection was closed here, whatever still waits to be sent.
+    pub(crate) fn closed(&self) -> bool {
+        self.receiver.is_closed()
     }
 
     /// The next message when one waits.
@@ -196,6 +204,12 @@ impl Remote {
         let (waiting, replies) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut connections) = self.connections.lock() {
+            // (Its oldest is ended for a new one past the most, as a page reloaded without closing leaves one behind)
+            let mut its: Vec<u64> = connections.iter().filter(|(_, open)| open.caller.key == caller.key).map(|(id, _)| *id).collect();
+            its.sort_unstable();
+            for oldest in its.iter().take((its.len() + 1).saturating_sub(MOST_CONNECTIONS)) {
+                connections.remove(oldest);
+            }
             connections.insert(
                 id,
                 Connection {
@@ -454,7 +468,7 @@ impl Remote {
 /// Handles a message from a connected browser. A command runs in the background, and its reply is sent when it
 /// finishes, so a slow one, such as a pull, doesn't hold up the rest.
 pub(crate) fn receive(app: &AppCtx, id: u64, message: BrowserMessage) {
-    let Some(command) = app.state::<Remote>().handle(id, message) else {
+    let Some(mut command) = app.state::<Remote>().handle(id, message) else {
         return;
     };
     let app = app.clone();
@@ -463,7 +477,8 @@ pub(crate) fn receive(app: &AppCtx, id: u64, message: BrowserMessage) {
             &app,
             &command.caller,
             &command.cmd,
-            command.args.clone(),
+            // (Given over, not copied: they can be megabytes, for as long as the command runs)
+            std::mem::take(&mut command.args),
             &command.via,
         )
         .await;

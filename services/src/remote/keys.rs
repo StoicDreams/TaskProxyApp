@@ -120,16 +120,19 @@ pub(crate) fn sha256_hex(text: &str) -> String {
 /// The code people compare a browser by, such as `ABC-DEF`: SHA-256 of the key's 65 bytes, the first 6 bytes each
 /// taken modulo 32 into the alphabet. None when `key` isn't a public key.
 pub(crate) fn browser_code(key: &str) -> Option<String> {
+    code_of(key, 6)
+}
+
+/// The code a computer is allowed by, such as `ABC-DEF-GHJ-KLM`: as `browser_code`, which it starts with, and twice as
+/// long, as a key made to have the short one can be found by trying.
+pub(crate) fn computer_code(key: &str) -> Option<String> {
+    code_of(key, 12)
+}
+
+fn code_of(key: &str, letters: usize) -> Option<String> {
     let hash = Sha256::digest(public_key_bytes(key)?);
-    let letters: Vec<char> = hash[..6]
-        .iter()
-        .map(|byte| CODE_ALPHABET[(byte % 32) as usize] as char)
-        .collect();
-    Some(format!(
-        "{}-{}",
-        letters[..3].iter().collect::<String>(),
-        letters[3..].iter().collect::<String>()
-    ))
+    let letters: Vec<char> = hash[..letters].iter().map(|byte| CODE_ALPHABET[(byte % 32) as usize] as char).collect();
+    Some(letters.chunks(3).map(|three| three.iter().collect::<String>()).collect::<Vec<_>>().join("-"))
 }
 
 /// Fixed values the website's tests assert too, so both sides agree on every format.
@@ -169,6 +172,8 @@ mod tests {
         assert!(!public.contains('=') && !public.contains('+') && !public.contains('/'));
         assert_eq!(public_key_bytes(&public).unwrap().len(), 65);
         assert_eq!(browser_code(&public).unwrap(), fixed::CODE);
+        let longer = computer_code(&public).unwrap();
+        assert!(longer.starts_with(fixed::CODE) && longer.split('-').map(str::len).eq([3; 4]), "{longer}");
 
         let signature = key.sign(&["line one", "line two"]).unwrap();
         assert_eq!(signature.len(), 86);

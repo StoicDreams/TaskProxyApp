@@ -37,6 +37,7 @@ impl Find {
             exclude: self.exclude.clone(),
             page: None,
             file: None,
+            asker: String::new(),
         }
     }
 }

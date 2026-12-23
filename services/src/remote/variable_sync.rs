@@ -377,7 +377,7 @@ pub(crate) fn project_patch(project: &ProjectData, apply: &[(Key, Version)]) -> 
 
 /// A project's root repository's remote (its `origin`, else its first), as projects are matched by.
 pub(crate) fn root_remote(path: &str) -> Option<String> {
-    let repository = git2::Repository::open(path).ok()?;
+    let repository = crate::common::open_repo(path).ok()?;
     let names = repository.remotes().ok()?;
     let name = names.iter().flatten().find(|name| *name == "origin").or_else(|| names.iter().flatten().next())?.to_string();
     let remote = repository.find_remote(&name).ok()?;

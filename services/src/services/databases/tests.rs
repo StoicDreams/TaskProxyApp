@@ -662,6 +662,9 @@ async fn a_read_that_tried_to_change_data_is_told_apart() {
 fn what_reaches_past_a_reads_transaction_is_a_change() {
     for (hidden, kind) in [
         ("SELECT dblink_exec('dbname=shop', 'DELETE FROM orders')", "postgres"),
+        ("SELECT * FROM pg_logical_slot_get_changes('audit', NULL, NULL)", "postgres"),
+        ("SELECT pg_stat_reset()", "postgres"),
+        ("SELECT pg_wal_replay_pause()", "postgres"),
         ("SELECT \"dblink_exec\"('dbname=shop', 'DELETE FROM orders')", "postgres"),
         ("SELECT * FROM public.DBLINK('dbname=shop', 'DELETE FROM orders RETURNING 1') AS t(n int)", "postgres"),
         ("SELECT U&\"dblin\\006B_exec\"('dbname=shop', 'DELETE FROM orders')", "postgres"),
@@ -755,4 +758,107 @@ fn a_refused_certificate_says_when_it_ended_or_whose_it_is() {
         let said = drivers::why(&err, host);
         assert!(said.contains(says), "{said}");
     }
+}
+
+/// Only a database on this computer or a local address may be reached without encryption: everywhere else it's
+/// required, whatever the project's file says.
+#[test]
+fn encryption_is_required_but_for_a_local_database() {
+    let tls = |host: &str, chosen: &str| tls_for(&Place { host: String::from(host), tls: String::from(chosen), ..Place::default() });
+    for host in ["db.example.com", "8.8.8.8", "2606:4700::1111", "localhost.example.com", "10.example.com", "dbserver"] {
+        for chosen in ["", "prefer", "disable", "require"] {
+            assert_eq!(tls(host, chosen), "require", "{host} {chosen}");
+        }
+    }
+    for host in ["localhost", "LOCALHOST ", "db.localhost", "127.0.0.1", "[::1]", "10.0.0.5", "172.16.3.4", "192.168.1.20", "fd00::5"] {
+        assert_eq!((tls(host, "").as_str(), tls(host, "disable").as_str(), tls(host, "require").as_str()), ("prefer", "disable", "require"), "{host}");
+    }
+}
+
+/// A PostgreSQL server that has no encryption is never sent a password when it's required; a local one's **When
+/// offered** connects without.
+#[tokio::test]
+async fn a_server_without_encryption_is_refused_where_its_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    crate::os::play(&app);
+    for (kind, tls) in [("postgres", "require"), ("mysql", "require"), ("mysql", "prefer")] {
+        // (It hears what's sent, and answers that it has no encryption, as each kind does)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (heard, mut hears) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let heard = heard.clone();
+                tokio::spawn(async move {
+                    if kind == "mysql" {
+                        // (Its greeting: protocol 10, no SSL among what it can do)
+                        let mut greeting = vec![10];
+                        greeting.extend(b"8.0.0\0");
+                        greeting.extend([1, 0, 0, 0]);
+                        greeting.extend(b"abcdefgh\0");
+                        greeting.extend([0x01, 0x82, 33, 2, 0, 0x08, 0x00, 21]);
+                        greeting.extend([0; 10]);
+                        greeting.extend(b"ijklmnopqrst\0mysql_native_password\0");
+                        let mut packet = vec![greeting.len() as u8, 0, 0, 0];
+                        packet.extend(greeting);
+                        let _ = socket.write_all(&packet).await;
+                    }
+                    let mut bytes = vec![0; 4096];
+                    while let Ok(read) = socket.read(&mut bytes).await {
+                        if read == 0 {
+                            break;
+                        }
+                        let _ = heard.send(bytes[..read].to_vec());
+                        let _ = socket.write_all(b"N").await;
+                    }
+                });
+            }
+        });
+        let target = Target { kind: String::from(kind), host: String::from("127.0.0.1"), port, database: String::from("shop"), user: String::from("pat"), password: String::from("s3cret"), file: PathBuf::new(), namespace: String::new(), tls: String::from(tls), trust_cert: false, via: None };
+        let ask = Ask { sql: String::from("SELECT 1"), params: Vec::new(), read_only: true, rows: 1, timeout: Duration::from_secs(60) };
+        let running = tokio::spawn(drivers::run(crate::os::of(&app), target, ask));
+        let user_sent = |sent: &[u8]| sent.windows(3).any(|part| part == b"pat");
+        if tls == "require" {
+            let err = tokio::time::timeout(Duration::from_secs(60), running).await.unwrap().unwrap().unwrap_err();
+            assert!(err.contains("refused"), "{kind}: {err}");
+            while let Ok(sent) = hears.try_recv() {
+                assert!(!user_sent(&sent), "{kind} was sent the sign-in unencrypted");
+            }
+        } else {
+            // (It signs in without: the played server says nothing more, so that's as far as it goes)
+            loop {
+                let sent = tokio::time::timeout(Duration::from_secs(60), hears.recv()).await.expect("it signs in").unwrap();
+                if user_sent(&sent) {
+                    break;
+                }
+            }
+            running.abort();
+        }
+        server.abort();
+    }
+}
+
+/// A local SurrealDB with **When offered** is asked with encryption when it answers so, else without; the query and
+/// the password are sent only once that's known.
+#[tokio::test]
+async fn a_local_surrealdb_is_asked_with_the_encryption_it_offers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    let played = crate::os::play(&app);
+    let reply = |body: Value| crate::os::HttpReply { status: 200, headers: Vec::new(), body: body.to_string().into_bytes() };
+    let target = |host: &str| Target { kind: String::from("surrealdb"), host: String::from(host), port: 8000, database: String::from("main"), user: String::from("root"), password: String::from("s3cret"), file: PathBuf::new(), namespace: String::from("app"), tls: String::from("prefer"), trust_cert: true, via: None };
+    let ask = Ask { sql: String::from("SELECT 1"), params: Vec::new(), read_only: true, rows: 1, timeout: Duration::from_secs(60) };
+    let answer = json!([{ "status": "OK", "result": [{ "n": 1 }] }]);
+    played.reply("http://localhost:8000/health", reply(json!({})));
+    played.reply("http://localhost:8000/sql", reply(answer.clone()));
+    played.reply("https://127.0.0.1:8000/health", reply(json!({})));
+    played.reply("https://127.0.0.1:8000/sql", reply(answer));
+    for host in ["localhost", "127.0.0.1"] {
+        assert_eq!(drivers::run(crate::os::of(&app), target(host), ask.clone()).await.unwrap()[0].rows, vec![vec![json!(1)]], "{host}");
+    }
+    let sent = played.sent();
+    assert_eq!(sent.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), ["https://localhost:8000/health", "http://localhost:8000/health", "http://localhost:8000/sql", "https://127.0.0.1:8000/health", "https://127.0.0.1:8000/sql"]);
+    assert!(sent.iter().all(|s| s.trust_cert) && sent.iter().filter(|s| s.url.ends_with("/health")).all(|s| s.headers.is_empty()));
 }

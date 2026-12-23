@@ -127,3 +127,20 @@ fn a_pages_matches_are_placed_in_their_segments_reading_it_once() {
     assert_eq!(again, found);
     assert!(SEGMENT_LINES_READ.with(|read| read.get()) <= text.lines().count(), "the page is read once to place its matches");
 }
+
+/// A search whose asker asked again since is given up, and one of another asker, or of none, is not.
+#[test]
+fn a_newer_search_ends_the_one_before_it() {
+    let (dir, root) = project();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    let run = |asker: &str, number: u64| search_unless(&root, &ask("deploy", &["files"]), None, &[], || superseded(&app, asker, number));
+    let first = begin(&app, "window");
+    assert!(run("window", first).is_ok());
+    let second = begin(&app, "window");
+    assert!(run("window", first).unwrap_err().contains("newer search"));
+    begin(&app, "other");
+    assert!(run("window", second).is_ok());
+    let any = begin(&app, "");
+    begin(&app, "");
+    assert!(run("", any).is_ok());
+}

@@ -176,12 +176,12 @@ async fn listed(app: &AppCtx, desktop_id: &str) -> Result<PeerInfo, String> {
 }
 
 /// The account's other computers, and this computer's state with each: `{code, computers: [{desktopId, name,
-/// active, lastSeen, state, level?, reason?, keyChanged}]}`. `code` is this computer's own, which the other computer
-/// shows while it waits for approval.
+/// active, lastSeen, state, level?, reason?, keyChanged, code?}]}`. A `code` is of a computer's key: this one's own,
+/// and each other's as it's listed, compared with what that computer shows before it's allowed.
 pub(crate) async fn peer_list(app: AppCtx) -> Result<Value, String> {
     let code = {
         let mut store = lock(&app.state::<super::Remote>().store)?;
-        store.signing_key().ok().and_then(|key| keys::browser_code(&key.public_key()))
+        store.signing_key().ok().and_then(|key| keys::computer_code(&key.public_key()))
     };
     let played: Vec<PeerInfo> = lock(&peers(&app).played)?.values().map(|(info, ..)| info.clone()).collect();
     let mut list = if played.is_empty() {
@@ -221,6 +221,7 @@ pub(crate) async fn peer_list(app: AppCtx) -> Result<Value, String> {
             }
             // Whether it may connect to this one, is asking to, and when variables last synced with it
             let known = !info.public_key.is_empty();
+            shown["code"] = Value::from(keys::computer_code(&info.public_key));
             shown["allowed"] = Value::from(known && allowed.contains(&info.public_key));
             shown["asking"] = Value::from(known && asking.iter().any(|request| request.key == info.public_key));
             if known && let Some(synced) = super::variable_sync::last_synced(&app, &info.public_key) {
@@ -232,11 +233,24 @@ pub(crate) async fn peer_list(app: AppCtx) -> Result<Value, String> {
     Ok(serde_json::json!({ "code": code, "computers": computers }))
 }
 
+/// Refuses `info`'s key when it isn't the one whose `code` was shown (none: nothing was).
+fn same_code(info: &PeerInfo, code: Option<&str>) -> Result<(), String> {
+    if code.is_some_and(|code| keys::computer_code(&info.public_key).as_deref() != Some(code)) {
+        return Err(format!("{}'s key changed since its code was shown. Choose Refresh, and compare the new code.", info.name));
+    }
+    Ok(())
+}
+
 /// Allows the computer `desktop_id` to connect to this one, with everything, and to sync variables with it (`on`), by
 /// the key it's listed with (remembered from then on); or stops allowing it, which ends its connections here and
 /// its syncing. Returns the list after it.
-pub(crate) async fn peer_allow(app: AppCtx, desktop_id: String, on: bool) -> Result<Value, String> {
+///
+/// `code` is the key's code that was shown and agreed to: a key listed with another since isn't allowed.
+pub(crate) async fn peer_allow(app: AppCtx, desktop_id: String, on: bool, code: Option<String>) -> Result<Value, String> {
     let info = listed(&app, &desktop_id).await?;
+    if on {
+        same_code(&info, code.as_deref())?;
+    }
     let remote = app.state::<super::Remote>();
     let key = {
         let mut store = lock(&remote.store)?;
@@ -511,9 +525,10 @@ pub(crate) async fn peer_forget(app: AppCtx, desktop_id: String) -> Result<Value
 }
 
 /// Trusts the key `desktop_id` is listed with now, in place of the one remembered, and connects.
-pub(crate) async fn peer_trust_key(app: AppCtx, desktop_id: String) -> Result<Value, String> {
+pub(crate) async fn peer_trust_key(app: AppCtx, desktop_id: String, code: Option<String>) -> Result<Value, String> {
     lock(&peers(&app).listed)?.retain(|peer| peer.desktop_id != desktop_id);
     let info = listed(&app, &desktop_id).await?;
+    same_code(&info, code.as_deref())?;
     lock(&app.state::<super::Remote>().store)?.remember_peer(&desktop_id, &info.name, &info.public_key);
     super::service::save_store(&app).await?;
     peer_connect(app, desktop_id).await
@@ -756,8 +771,13 @@ mod tests {
         let (laptop, studio) = (&listed["computers"][0], &listed["computers"][1]);
         assert_eq!((studio["name"].clone(), studio["asking"].clone(), studio["allowed"].clone()), (json!("Studio"), json!(true), json!(false)));
         assert_eq!((laptop["asking"].clone(), laptop["allowed"].clone()), (json!(false), json!(false)));
+        assert_eq!(studio["code"], json!(keys::computer_code(&key).unwrap()), "the code Studio shows as its own");
 
-        let listed = peer_allow(app.clone(), String::from("d1"), true).await.unwrap();
+        // (A key listed in place of the one whose code was shown isn't allowed)
+        let other = keys::computer_code(&keys::SigningKey::generate().unwrap().public_key());
+        assert!(peer_allow(app.clone(), String::from("d1"), true, other).await.unwrap_err().contains("compare the new code"));
+        assert!(remote.store.lock().unwrap().find(&key).is_none());
+        let listed = peer_allow(app.clone(), String::from("d1"), true, studio["code"].as_str().map(String::from)).await.unwrap();
         assert_eq!((listed["computers"][1]["asking"].clone(), listed["computers"][1]["allowed"].clone()), (json!(false), json!(true)));
         assert_eq!(listed["computers"][1]["lastSynced"], Value::Null, "approved for sync, never synced");
         assert_eq!(remote.store.lock().unwrap().find(&key).map(|a| (a.level, a.kind)), Some((Level::Commit, super::super::browsers::Kind::Computer)));
@@ -765,7 +785,7 @@ mod tests {
         assert_eq!(remote.waiting.lock().unwrap().decide(&mut store, &offer, super::super::now_ms()), super::super::browsers::Decision::Connect(Level::Commit));
         assert!(super::super::variable_sync::require_sync_computer(&app, &key).is_ok());
 
-        let listed = peer_allow(app.clone(), String::from("d1"), false).await.unwrap();
+        let listed = peer_allow(app.clone(), String::from("d1"), false, None).await.unwrap();
         assert_eq!(listed["computers"][1]["allowed"], false);
         assert!(listed["computers"][1].get("lastSynced").is_none());
         assert!(remote.store.lock().unwrap().find(&key).is_none());
@@ -877,7 +897,7 @@ mod tests {
         assert!(super::super::service::status(&desk).unwrap().waiting.is_empty(), "nothing was offered");
 
         // Trusted, it offers, and waits for approval there with this computer's code.
-        peer_trust_key(laptop.clone(), String::from("desk-1")).await.unwrap();
+        peer_trust_key(laptop.clone(), String::from("desk-1"), None).await.unwrap();
         let waiting = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let waiting = super::super::service::status(&desk).unwrap().waiting;
@@ -891,7 +911,7 @@ mod tests {
         .expect("the desk is asked");
         let own = laptop.state::<super::super::Remote>().store.lock().unwrap().signing_key().unwrap().public_key();
         assert_eq!(waiting[0].code, keys::browser_code(&own).unwrap());
-        assert_eq!(peer_list(laptop.clone()).await.unwrap()["code"], json!(keys::browser_code(&own).unwrap()));
+        assert_eq!(peer_list(laptop.clone()).await.unwrap()["code"], json!(keys::computer_code(&own).unwrap()));
         assert!(!peer_list(laptop.clone()).await.unwrap()["computers"][0]["keyChanged"].as_bool().unwrap());
         peer_disconnect(laptop, String::from("desk-1")).await.unwrap();
     }

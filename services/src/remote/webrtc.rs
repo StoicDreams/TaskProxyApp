@@ -121,7 +121,8 @@ pub(crate) struct Servers {
 
 /// A connection's sockets: one on each local address, and the relay's when the TURN server gave one.
 pub(crate) struct Net {
-    pub sockets: Vec<Arc<UdpSocket>>,
+    /// Each with its own address, which every packet sent is matched with.
+    pub sockets: Vec<(SocketAddr, Arc<UdpSocket>)>,
     pub relay: Option<Arc<turn::Relay>>,
 }
 
@@ -159,7 +160,7 @@ pub(crate) async fn bind(
         };
         if let Ok(candidate) = Candidate::host(local, "udp") {
             rtc.add_local_candidate(candidate);
-            sockets.push(Arc::new(socket));
+            sockets.push((local, Arc::new(socket)));
         }
     }
     if sockets.is_empty() {
@@ -176,10 +177,9 @@ pub(crate) async fn bind(
         // Every socket asks at the same time, so the answer waits for the slowest one, not for each in turn.
         let asking: Vec<_> = sockets
             .iter()
-            .map(|socket| {
-                let socket = socket.clone();
+            .map(|(local, socket)| {
+                let (local, socket) = (*local, socket.clone());
                 tokio::spawn(async move {
-                    let local = socket.local_addr().ok()?;
                     let public = stun::public_address(&socket, server, stun::WAIT).await?;
                     Some((public, local))
                 })
@@ -246,13 +246,10 @@ pub(crate) fn read_packets(net: &Net) -> (mpsc::Receiver<Packet>, Vec<tokio::tas
             }
         }));
     }
-    for socket in &net.sockets {
-        let socket = socket.clone();
+    for (local, socket) in &net.sockets {
+        let (local, socket) = (*local, socket.clone());
         let packets = packets.clone();
         readers.push(tokio::spawn(async move {
-            let Ok(local) = socket.local_addr() else {
-                return;
-            };
             let mut buffer = vec![0u8; MAX_DATAGRAM];
             while let Ok((len, from)) = socket.recv_from(&mut buffer).await {
                 if packets
@@ -272,10 +269,10 @@ pub(crate) fn read_packets(net: &Net) -> (mpsc::Receiver<Packet>, Vec<tokio::tas
 pub(crate) async fn transmit(net: &Net, transmit: &str0m::net::Transmit) {
     if let Some(relay) = net.relay.as_ref().filter(|relay| relay.relayed() == transmit.source) {
         relay.send(transmit.destination, &transmit.contents).await;
-    } else if let Some(socket) = net
+    } else if let Some((_, socket)) = net
         .sockets
         .iter()
-        .find(|socket| socket.local_addr().is_ok_and(|local| local == transmit.source))
+        .find(|(local, _)| *local == transmit.source)
     {
         let _ = socket
             .send_to(&transmit.contents, transmit.destination)
@@ -481,6 +478,11 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
         };
         let sleep_until = tokio::time::Instant::from_std(wait_until.min(Instant::now() + longest));
         let has_room = waiting.len() < MAX_WAITING_FRAMES;
+        // (Nothing more is taken from it while too much waits: whether it ended is asked instead, so a browser removed
+        // is let go of also while it takes nothing it's sent)
+        if !has_room && open.as_ref().is_some_and(|(_, outgoing, _)| outgoing.closed()) {
+            break String::from("This computer ended the connection.");
+        }
         let outgoing = async {
             match open.as_mut() {
                 Some((_, outgoing, _)) if has_room => outgoing.recv().await,
@@ -799,7 +801,7 @@ mod tests {
             .filter(|line| line.starts_with("a=candidate:"))
             .collect();
         assert_eq!(candidates.len(), 2, "{:?}", candidates);
-        let local = answered.net.sockets[0].local_addr().unwrap();
+        let local = answered.net.sockets[0].0;
         assert!(
             candidates.iter().any(|line| line.contains("typ host")
                 && line.contains(&format!(" 127.0.0.1 {} ", local.port()))),

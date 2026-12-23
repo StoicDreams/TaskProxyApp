@@ -230,7 +230,50 @@ pub(crate) fn read_project_text(root: &Path, relative: impl AsRef<Path>) -> io::
     if ensure_inside_root(root, &file).is_err() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "it leads outside the project"));
     }
+    // (A device or pipe is never one of a project's files, and reading one may never end)
+    if !fs::metadata(&file)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "it isn't a file"));
+    }
     fs::read_to_string(file)
+}
+
+/// The git repository whose folder is `folder`, refused when its own settings put its working folder elsewhere
+/// (`core.worktree`): a project copied with its `.git` could have a pull, a switch or a restore write files anywhere
+/// in the user's home (2026-12-22).
+pub(crate) fn open_repo(folder: impl AsRef<Path>) -> Result<git2::Repository, git2::Error> {
+    let folder = folder.as_ref();
+    let repository = git2::Repository::open(folder)?;
+    if let Some(work) = repository.workdir() {
+        let real = |path: &Path| fs::canonicalize(path).ok();
+        let asked = real(if folder.file_name().is_some_and(|name| name == ".git") { folder.parent().unwrap_or(folder) } else { folder });
+        if asked.is_none() || real(work) != asked {
+            return Err(git2::Error::from_str("This repository's settings put its files in another folder (core.worktree), so it was left alone."));
+        }
+    }
+    Ok(repository)
+}
+
+/// The repository `path` is in, looked for upward, held to its own folder as `open_repo` holds it.
+pub(crate) fn find_repo(path: impl AsRef<Path>) -> Result<git2::Repository, git2::Error> {
+    let path = path.as_ref();
+    match path.ancestors().find(|folder| folder.join(".git").exists()) {
+        Some(folder) => open_repo(folder),
+        None => Err(git2::Error::from_str("It isn't in a git repository.")),
+    }
+}
+
+/// `text` with what can't be seen, or changes how the rest reads, written out as `\u{202E}`: control, bidirectional and
+/// zero-width characters. For what someone is asked to allow, so it reads as what will be done (2026-12-22).
+pub fn plainly(text: &str) -> String {
+    let hidden = |c: char| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) { out.push_str(&format!("\\u{{{:X}}}", c as u32)) } else { out.push(c) }
+    }
+    out
 }
 
 /// `target`'s path from `root`, as it really is: links followed as far as it exists (the rest as given, never `..`).
@@ -268,6 +311,28 @@ pub(crate) fn reaches_git_dir(root: &Path, target: &Path) -> bool {
 /// script saved from Files lost its executable bit). A link is replaced by the file, never written through: where it
 /// leads is not for this to judge.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_atomic_as(path, contents, false)
+}
+
+/// `write_atomic`, for a file only this user may read, whatever the one it replaces allowed.
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_atomic_as(path, contents, true)
+}
+
+/// Opens the new file written beside `path` before it takes its place.
+fn open_beside(temp: &Path, only_ours: bool) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if only_ours {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = only_ours;
+    options.open(temp)
+}
+
+fn write_atomic_as(path: &Path, contents: &[u8], private: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -277,11 +342,13 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         .unwrap_or_default();
     let temp = path.with_file_name(format!(".{}.{}.tmp", name, Uuid::now_v7().simple()));
     let write_result = (|| {
-        let mut file = fs::File::create(&temp)?;
+        let replaced = fs::symlink_metadata(path).ok().filter(|replaced| replaced.is_file());
+        // (One that takes another's place is only this user's until it has the other's permissions, which may be private)
+        let mut file = open_beside(&temp, private || replaced.is_some())?;
         io::Write::write_all(&mut file, contents)?;
         file.sync_all()?;
-        if let Ok(replaced) = fs::symlink_metadata(path)
-            && replaced.is_file()
+        if !private
+            && let Some(replaced) = replaced
         {
             fs::set_permissions(&temp, replaced.permissions())?;
         }
@@ -425,6 +492,82 @@ mod tests {
 
     use super::*;
 
+    /// A repository whose settings put its files in another folder is refused, however it's found; an ordinary one, a
+    /// submodule and a linked worktree open.
+    #[test]
+    fn a_repository_working_in_another_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home/project");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        assert!(open_repo(&root).is_ok() && open_repo(root.join(".git")).is_ok() && find_repo(root.join("src")).is_ok());
+        let who = git2::Signature::now("Sam", "sam@example.com").unwrap();
+        let tree = repo.find_tree(repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &who, &who, "Start", &tree, &[]).unwrap();
+        let linked = dir.path().join("linked");
+        repo.worktree("linked", &linked, None).unwrap();
+        assert!(open_repo(&linked).is_ok(), "a linked worktree");
+        // As git keeps a submodule: its own folder names the parent's `.git/modules`, which names it back
+        let inner = root.join("sub");
+        let kept = root.join(".git/modules/sub");
+        git2::Repository::init_opts(&inner, git2::RepositoryInitOptions::new().no_reinit(true)).unwrap();
+        fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        fs::rename(inner.join(".git"), &kept).unwrap();
+        fs::write(inner.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        git2::Config::open(&kept.join("config")).unwrap().set_str("core.worktree", "../../../sub").unwrap();
+        assert!(open_repo(&inner).is_ok(), "a submodule");
+        repo.config().unwrap().set_str("core.worktree", "../..").unwrap();
+        for refused in [open_repo(&root), open_repo(root.join(".git")), find_repo(root.join("src"))] {
+            assert!(refused.err().is_some_and(|err| err.message().contains("core.worktree")));
+        }
+    }
+
+    /// What someone is asked to allow shows the characters that hide or turn round the rest.
+    #[test]
+    fn hidden_characters_are_written_out() {
+        assert_eq!(plainly("rm \u{202e}txt.sh\u{200b}\r"), "rm \\u{202E}txt.sh\\u{200B}\\u{D}");
+        assert_eq!(plainly("Ünïcode, 日本語 and 👍\n\tkept"), "Ünïcode, 日本語 and 👍\n\tkept");
+    }
+
+    /// A project's file is read only when it's a file: a link out of the project, or a folder, isn't.
+    #[test]
+    fn only_a_projects_own_files_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.json"), "[]").unwrap();
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        assert_eq!(read_project_text(dir.path(), "a.json").unwrap(), "[]");
+        assert_eq!(read_project_text(dir.path(), "none.json").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(read_project_text(dir.path(), "folder").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/zero", dir.path().join("endless.json")).unwrap();
+            assert!(read_project_text(dir.path(), "endless.json").is_err());
+            // (A pipe nothing writes to is never waited for)
+            let pipe = std::ffi::CString::new(dir.path().join("pipe.json").to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: a path of this test's own, ended with a nul
+            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+            let (answered, answer) = std::sync::mpsc::channel();
+            let root = dir.path().to_path_buf();
+            std::thread::spawn(move || answered.send(read_project_text(&root, "pipe.json").is_err()));
+            assert!(answer.recv_timeout(std::time::Duration::from_secs(20)).expect("answered at once"));
+        }
+    }
+
+    /// A private file is only this user's to read, even over one others could.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_only_this_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.enc");
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&file, b"new").unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        write_atomic(&file, b"kept").unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
     /// Paths differ by case only where the file system tells them apart: on Linux, not on Windows or macOS.
     #[test]
     fn paths_are_compared_by_case_as_the_computer_does() {
@@ -513,6 +656,20 @@ mod tests {
         assert_eq!(fs::read_to_string(&link).unwrap(), "echo three");
         assert_eq!(fs::read_to_string(&script).unwrap(), "echo two", "what it led to is as it was");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "no temp file left");
+    }
+
+    /// What's written beside a private file before it takes its place can't be read by others meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn the_new_file_written_beside_a_private_one_is_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = open_beside(&dir.path().join(".key.tmp"), true).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let key = dir.path().join("key");
+        write_private(&key, b"one").unwrap();
+        write_atomic(&key, b"two").unwrap();
+        assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

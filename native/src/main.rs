@@ -152,11 +152,11 @@ fn main() {
     {
         let args: Vec<String> = std::env::args().collect();
         if snapshot::asked(&args) {
-            std::process::exit(snapshot::run(&args));
+            taskproxy::lifecycle::end_process(snapshot::run(&args));
         }
         #[cfg(feature = "record")]
         if record::asked(&args) {
-            std::process::exit(record::run(&args));
+            taskproxy::lifecycle::end_process(record::run(&args));
         }
     }
     windows_app_id();
@@ -173,6 +173,9 @@ fn main() {
     if let Ok(dir) = &dir
         && std::fs::create_dir_all(dir).is_ok()
     {
+        // (Logs, chats and settings are kept here: only this user's to read)
+        #[cfg(unix)]
+        let _ = std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
         crash_log::install(dir);
     }
     // One copy at a time: a copy started while one runs shows that one's window instead.
@@ -190,6 +193,7 @@ fn main() {
         Err(_) => (None, None),
     };
     taskproxy::os::limit_git_network_waits();
+    taskproxy::memory::give_back_unused();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -200,6 +204,10 @@ fn main() {
     {
         let _entered = runtime.enter();
         taskproxy::lifecycle::start(&app);
+    }
+    // Data files from before the stronger key are written again with it, beside everything else
+    if let Ok(dir) = app.data_dir() {
+        std::thread::spawn(move || taskproxy::appdata::strengthen_older_files(&dir));
     }
     // Remote browsers see the app's own screens, run here (remote_screens.rs)
     taskproxy::remote::screens::serve(&app, std::sync::Arc::new(remote_screens::NativeScreens::new(app.clone())));
@@ -214,7 +222,7 @@ fn main() {
         winit_window::run(app, host, listener)
     };
     end_runtime(runtime);
-    std::process::exit(code);
+    taskproxy::lifecycle::end_process(code);
 }
 
 /// How long the app, once everything is saved, lets work still running finish before it ends.

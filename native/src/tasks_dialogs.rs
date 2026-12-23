@@ -279,7 +279,7 @@ pub fn link_choices(list: &Value, id: &str, have: &[String], kind: usize, search
 }
 
 fn link_ui(ui: &mut Ui, page: &mut TasksPage, id: &str, of: Kind, have: &mut Vec<String>, kind: &mut usize, search: &mut String) -> bool {
-    let list = page.list.clone().and_then(Result::ok).unwrap_or(Value::Null);
+    let list = page.list.clone().and_then(Result::ok).unwrap_or_default();
     let mut open = true;
     let mut picked = None;
     let answer = DialogForm::new("Add Link", &[]).width(620.0).cancel("Done").show(ui, &mut open, |ui| {

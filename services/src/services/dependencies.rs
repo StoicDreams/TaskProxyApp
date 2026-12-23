@@ -390,7 +390,7 @@ async fn look_up(app: &AppCtx, d: &Dependency) -> (Value, bool, bool) {
     let mut osv_answered = d.current.is_empty();
     if !d.current.is_empty() {
         let body = json!({ "version": d.current, "package": { "name": d.name, "ecosystem": ecosystem(d.manager) } }).to_string();
-        let send = HttpSend { method: String::from("POST"), url: String::from("https://api.osv.dev/v1/query"), headers: vec![(String::from("Content-Type"), String::from("application/json"))], body: body.into_bytes(), most: MOST, timeout: Duration::from_secs(20), via: None };
+        let send = HttpSend { method: String::from("POST"), url: String::from("https://api.osv.dev/v1/query"), headers: vec![(String::from("Content-Type"), String::from("application/json"))], body: body.into_bytes(), most: MOST, timeout: Duration::from_secs(20), via: None, trust_cert: false };
         if let Ok(reply) = os.http_send(send).await
             && (200..300).contains(&reply.status)
             && let Ok(found) = serde_json::from_slice::<Value>(&reply.body)

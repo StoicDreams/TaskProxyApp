@@ -4,6 +4,10 @@
 
 use crate::prelude::*;
 use std::collections::VecDeque;
+use std::sync::LazyLock;
+
+/// Of those, the most that say who connected and what was changed, which reading never pushes out.
+const KEEP_CHANGES: usize = KEEP * 4 / 5;
 
 const FILE: &str = "remote-log.enc";
 pub(crate) const KEEP: usize = 1000;
@@ -39,6 +43,17 @@ pub(crate) struct AuditLog {
     unread: bool,
 }
 
+/// Whether an entry is a command that only reads (a View one).
+fn only_read(entry: &Entry) -> bool {
+    READS.contains(entry.cmd.as_str())
+}
+
+/// The commands a View browser may send.
+static READS: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| {
+    use crate::commands::{Access, COMMANDS};
+    COMMANDS.iter().filter(|(_, access)| matches!(access, Access::BrowserOnly | Access::Browser(super::browsers::Level::View))).map(|(name, _)| *name).collect()
+});
+
 impl AuditLog {
     pub(crate) fn record(&mut self, mut entry: Entry) {
         if let Some(error) = &entry.error
@@ -52,8 +67,12 @@ impl AuditLog {
             entry.cmd = entry.cmd.chars().take(CMD_CHARS).collect::<String>() + "…";
         }
         self.entries.push_back(entry);
+        // (The oldest that only read goes first: a thousand reads, a few seconds' worth, took every trace of who
+        // connected and what they changed)
         while self.entries.len() > KEEP {
-            self.entries.pop_front();
+            let changes = self.entries.iter().filter(|kept| !only_read(kept)).count();
+            let goes = self.entries.iter().position(|kept| only_read(kept) == (changes <= KEEP_CHANGES)).unwrap_or(0);
+            self.entries.remove(goes);
         }
         self.dirty = true;
     }
@@ -145,6 +164,26 @@ mod tests {
         assert_eq!(latest.len(), KEEP);
         assert_eq!(latest[0].at, KEEP as u64 + 4);
         assert_eq!(latest[KEEP - 1].at, 5);
+    }
+
+    /// However much a browser reads, who connected and what was changed stays, up to most of the log.
+    #[test]
+    fn reads_never_push_out_what_was_changed() {
+        let mut log = AuditLog::default();
+        log.record(Entry { cmd: "connect".into(), ..entry(1) });
+        log.record(Entry { cmd: "write_project_file".into(), ..entry(2) });
+        for n in 3..(KEEP as u64 * 2) {
+            log.record(entry(n));
+        }
+        let latest = log.latest();
+        assert_eq!(latest.len(), KEEP);
+        assert_eq!(latest[KEEP - 1].cmd, "connect");
+        assert_eq!(latest[KEEP - 2].cmd, "write_project_file");
+        for n in 0..(KEEP as u64) {
+            log.record(Entry { cmd: "connect".into(), ..entry(n) });
+        }
+        let latest = log.latest();
+        assert_eq!((latest.len(), latest.iter().filter(|e| e.cmd == "connect").count()), (KEEP, KEEP_CHANGES));
     }
 
     /// Saving the log waits for a save of it begun before and still writing, then writes it as it is by then: the older

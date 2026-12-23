@@ -78,6 +78,10 @@ impl Registry {
         if !signed && list.iter().any(|installed| installed.id == manifest.id && installed.signed) {
             return Err(format!("A signed plugin with the id {} is installed. Remove it first: its sign-ins and saved data go with it.", manifest.id));
         }
+        // (An older one is signed too: offered in place of a newer one, it would bring back what was fixed since)
+        if signed && let Some(had) = list.iter().find(|installed| installed.id == manifest.id && installed.signed) {
+            crate::services::self_update::not_older(&manifest.name, &manifest.version, &had.version)?;
+        }
         if wasm.len() > WASM_MAX_BYTES {
             return Err(String::from("The plugin is larger than 20 MB."));
         }
@@ -191,6 +195,19 @@ mod tests {
 
     fn with_version(version: &str) -> String {
         TEST_MANIFEST.replace("\"2.1.0\"", &format!("\"{}\"", version))
+    }
+
+    /// A signed plugin is never replaced by an older signed one, only by its own version again or a newer one.
+    #[test]
+    fn a_signed_plugin_never_goes_back_to_an_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        registry.install(&with_version("2.10.0"), TEST_WASM, true).unwrap();
+        assert!(registry.install(&with_version("2.9.0"), TEST_WASM, true).unwrap_err().contains("older"));
+        assert_eq!(registry.list()[0].version, "2.10.0");
+        registry.install(&with_version("2.10.0"), TEST_WASM, true).unwrap();
+        registry.remove("test").unwrap();
+        registry.install(&with_version("2.9.0"), TEST_WASM, true).unwrap();
     }
 
     #[test]

@@ -261,7 +261,7 @@ fn head_moves(root: &Path, old: &(String, String), new: &(String, String), paren
         Some(event) => vec![event],
         None => Vec::new(),
     };
-    let Ok(repo) = git2::Repository::open(root) else { return guess() };
+    let Ok(repo) = crate::common::open_repo(root) else { return guess() };
     let Ok(log) = repo.reflog("HEAD") else { return guess() };
     let mut moves: Vec<&'static str> = Vec::new();
     let mut reached = false;
@@ -297,7 +297,7 @@ fn head_moves(root: &Path, old: &(String, String), new: &(String, String), paren
 
 /// A project's git HEAD: its branch and commit, and the files changed from `from` (a commit) to it.
 fn head_of(root: &Path) -> Option<(String, String, git2::Repository)> {
-    let repo = git2::Repository::open(root).ok()?;
+    let repo = crate::common::open_repo(root).ok()?;
     let (branch, commit) = {
         let head = repo.head().ok()?;
         (head.shorthand().unwrap_or_default().to_string(), head.peel_to_commit().ok()?.id().to_string())
@@ -339,6 +339,9 @@ fn apply_changes(root: &Path, patterns: &[String], files: &mut BTreeMap<String, 
         rules.add(root.join(".git/info/exclude"));
         rules.build().ok()
     };
+    let left_out = |p: &Path, dir: bool| ignored.as_ref().is_some_and(|rules| rules.matched_path_or_any_parents(p, dir).is_ignore());
+    // (Each once: a build says the same file changed many times)
+    let changed: std::collections::BTreeSet<&std::path::PathBuf> = changed.iter().collect();
     for path in changed {
         let Ok(relative) = path.strip_prefix(root) else { continue };
         let relative = relative.to_string_lossy().replace('\\', "/");
@@ -346,9 +349,16 @@ fn apply_changes(root: &Path, patterns: &[String], files: &mut BTreeMap<String, 
             continue;
         }
         let inside = format!("{relative}/");
-        files.retain(|p, _| p != &relative && !p.starts_with(&inside));
+        files.remove(&relative);
+        let within: Vec<String> = files.range(inside.clone()..).map(|(p, _)| p).take_while(|p| p.starts_with(&inside)).cloned().collect();
+        for p in within {
+            files.remove(&p);
+        }
+        // (What's left out is asked before the disk is)
+        if left_out(path, false) {
+            continue;
+        }
         let Ok(meta) = std::fs::metadata(path) else { continue };
-        let left_out = |p: &Path, dir: bool| ignored.as_ref().is_some_and(|rules| rules.matched_path_or_any_parents(p, dir).is_ignore());
         if meta.is_dir() {
             if left_out(path, true) {
                 continue;
@@ -365,7 +375,7 @@ fn apply_changes(root: &Path, patterns: &[String], files: &mut BTreeMap<String, 
                     files.insert(inner, (meta.len(), meta.modified().ok()));
                 }
             }
-        } else if patterns.iter().any(|p| path_matches(p, &relative)) && !left_out(path, false) {
+        } else if patterns.iter().any(|p| path_matches(p, &relative)) {
             files.insert(relative, (meta.len(), meta.modified().ok()));
         }
     }
@@ -793,13 +803,18 @@ async fn look_at(app: &AppCtx, now: NaiveDateTime, root: &Path, saved: Option<&s
     let (before, changes) = if patterns.is_empty() {
         (None, None)
     } else {
-        let os = crate::os::of(app);
+        // (Watched from a thread that may wait, with nothing held: the system is told of every folder of the project)
+        if app.state::<TriggersState>().0.lock().is_ok_and(|all| all.get(&key).is_none_or(|w| w.watch.is_none() && !w.watch_failed)) {
+            let (os, folder) = (crate::os::of(app), root.to_path_buf());
+            let watch = crate::app::spawn_blocking(move || os.watch_files(&folder)).await.ok().flatten();
+            if let Ok(mut all) = app.state::<TriggersState>().0.lock() {
+                let w = all.entry(key.clone()).or_default();
+                w.watch_failed = watch.is_none();
+                w.watch = watch;
+            }
+        }
         app.state::<TriggersState>().0.lock().ok().map_or((None, None), |mut all| {
             let w = all.entry(key.clone()).or_default();
-            if w.watch.is_none() && !w.watch_failed {
-                w.watch = os.watch_files(root);
-                w.watch_failed = w.watch.is_none();
-            }
             let changes = w.watch.as_mut().map(|watch| watch.take());
             (w.files.clone().filter(|_| w.patterns == patterns), changes)
         })
@@ -1035,7 +1050,7 @@ fn head_and_parent(root: &Path) -> Option<((String, String), Option<String>)> {
 
 /// The files changed from commit `from` to `to` in the project's repository.
 fn changed_between(root: &Path, from: &str, to: &str) -> Vec<String> {
-    git2::Repository::open(root).map(|r| changed_files(&r, from, to)).unwrap_or_default()
+    crate::common::open_repo(root).map(|r| changed_files(&r, from, to)).unwrap_or_default()
 }
 
 /// Looks at every trusted saved project, the open one first, every `EVERY` while the app runs (`tick`): each one's

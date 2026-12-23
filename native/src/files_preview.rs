@@ -86,6 +86,8 @@ pub fn drawn_kind(path: &str) -> Option<Drawn> {
 pub struct Drawing {
     text: String,
     made: Made,
+    /// Where its picture is (an SVG's, an icon's), as last drawn.
+    shown: Option<fabric_ui::Rect>,
 }
 
 impl Drawing {
@@ -259,10 +261,11 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
             Drawn::WebUiIcon => Made::Icon(Icon::from_webui(text).map_err(|err| err.to_string())),
             Drawn::Html => Made::Html(std::sync::Arc::from(text)),
         };
-        *drawing = Some(Drawing { text: text.to_string(), made });
+        *drawing = Some(Drawing { text: text.to_string(), made, shown: None });
     }
     let name = path.rsplit('/').next().unwrap_or_default().to_string();
     let mut clicked = None;
+    let mut shown = None;
     if let Some(Drawing { made: Made::Picture(svg), .. }) = drawing.as_mut() {
         svg.poll();
         if let Svg::Ready(Ok(picture)) = svg
@@ -284,12 +287,12 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
         }
         Some(Made::Icon(Ok(icon))) => {
             let size = ui.available_width().min(ui.available_height()).clamp(16.0, 512.0);
-            ui.icon_labeled(icon, size, &name);
+            shown = Some(ui.icon_labeled(icon, size, &name).rect);
         }
         Some(Made::Picture(Svg::Ready(Ok(Picture { texture: Some(texture), size: (w, h), .. })))) => {
             let room = ui.available_width().min(ui.available_height()).clamp(16.0, 512.0);
             let scale = room / (*w).max(*h).max(1) as f32;
-            ui.image_labeled(*texture, fabric_ui::vec2(*w as f32 * scale, *h as f32 * scale), &name);
+            shown = Some(ui.image_labeled(*texture, fabric_ui::vec2(*w as f32 * scale, *h as f32 * scale), &name).rect);
         }
         Some(Made::Picture(Svg::Ready(Ok(_)))) => {}
         // (Looked at again a moment later: the drawing wakes nothing)
@@ -301,6 +304,9 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
             ui.wrapped_label(&format!("This can't be drawn: {err}"));
         }
         None => {}
+    }
+    if let Some(drawing) = drawing {
+        drawing.shown = shown;
     }
     clicked
 }
@@ -332,7 +338,8 @@ pub fn panic_reason(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// An image (`preview`, as read) fitted to the room there is and never drawn larger than it is, named `name`.
-pub fn image_ui(ui: &mut Ui, preview: &mut Option<Preview>, name: &str) {
+/// Where its picture is, once shown.
+pub fn image_ui(ui: &mut Ui, preview: &mut Option<Preview>, name: &str) -> Option<fabric_ui::Rect> {
     if let Some(Preview::Decoded(image)) = preview {
         let image = std::mem::replace(image, DecodedImage { width: 0, height: 0, rgba: Vec::new() });
         let (width, height) = (image.width, image.height);
@@ -353,10 +360,11 @@ pub fn image_ui(ui: &mut Ui, preview: &mut Option<Preview>, name: &str) {
             ui.weak(&format!("{width} × {height} pixels"));
             let (room_w, room_h) = (ui.available_width(), ui.available_height());
             let scale = (room_w / width).min(room_h / height).min(1.0);
-            ui.image_labeled(texture, vec2(width * scale, height * scale), name);
+            return Some(ui.image_labeled(texture, vec2(width * scale, height * scale), name).rect);
         }
         None => {}
     }
+    None
 }
 
 impl Files {
@@ -368,6 +376,9 @@ impl Files {
         };
         let path = tab.path.clone();
         let clicked = draw_text(ui, &mut self.sites, &format!("files:{path}"), &path, kind, &text, &mut tab.drawing);
+        if let Some(rect) = tab.drawing.as_ref().and_then(|d| d.shown) {
+            self.picture_ui(ui, &path, rect);
+        }
         match clicked.and_then(|url| link_target(&path, &url)) {
             Some(Ok(url)) => {
                 self.call(
@@ -396,7 +407,10 @@ impl Files {
     /// The tab's image, fitted to the room there is and never drawn larger than it is.
     pub(super) fn image_ui(&mut self, ui: &mut Ui, at: usize) {
         let name = self.tabs[at].path.rsplit('/').next().unwrap_or_default().to_string();
-        image_ui(ui, &mut self.tabs[at].image, &name);
+        if let Some(rect) = image_ui(ui, &mut self.tabs[at].image, &name) {
+            let path = self.tabs[at].path.clone();
+            self.picture_ui(ui, &path, rect);
+        }
     }
 }
 

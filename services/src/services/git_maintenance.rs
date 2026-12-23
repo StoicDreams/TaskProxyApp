@@ -326,7 +326,7 @@ fn repo_path(app: &AppCtx, repo: &str) -> Result<std::path::PathBuf, String> {
 
 pub(crate) async fn git_big_files(app: AppCtx, repo: String) -> Result<Vec<Value>, String> {
     let path = repo_path(&app, &repo)?;
-    tokio::task::spawn_blocking(move || big_files(&Repository::open(&path).map_err(|e| e.to_string())?)).await.map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || big_files(&crate::common::open_repo(&path).map_err(|e| e.to_string())?)).await.map_err(|e| e.to_string())?
 }
 
 pub(crate) async fn git_remove_from_history(app: AppCtx, repo: String, paths: Vec<String>) -> Result<String, String> {
@@ -334,7 +334,7 @@ pub(crate) async fn git_remove_from_history(app: AppCtx, repo: String, paths: Ve
     let held = Working::take(&path)?;
     let changed = tokio::task::spawn_blocking(move || {
         let _held = held;
-        remove_from_history(&Repository::open(&path).map_err(|e| e.to_string())?, &paths)
+        remove_from_history(&crate::common::open_repo(&path).map_err(|e| e.to_string())?, &paths)
     })
     .await.map_err(|e| e.to_string())??;
     Ok(format!("Rewrote {changed} commit{}. Compact the repository to free the room, and force push to send it.", if changed == 1 { "" } else { "s" }))
@@ -345,7 +345,7 @@ pub(crate) async fn git_squash_history(app: AppCtx, repo: String, message: Strin
     let held = Working::take(&path)?;
     let branch = tokio::task::spawn_blocking(move || {
         let _held = held;
-        squash_history(&Repository::open(&path).map_err(|e| e.to_string())?, &message)
+        squash_history(&crate::common::open_repo(&path).map_err(|e| e.to_string())?, &message)
     })
     .await.map_err(|e| e.to_string())??;
     Ok(format!("{branch} is one commit now. Compact the repository to free the room, and force push to send it."))
@@ -353,14 +353,20 @@ pub(crate) async fn git_squash_history(app: AppCtx, repo: String, message: Strin
 
 /// Lets go of what nothing refers to (git's `reflog expire` and `gc --prune=now`), saying the `.git` folder's size
 /// before and after.
+///
+/// Only in a trusted project: git runs the programs a repository's own settings name (`gc.recentObjectsHook`,
+/// `core.fsmonitor`), and a project copied with its `.git` brings those settings (2026-12-22).
 pub(crate) async fn git_compact(app: AppCtx, repo: String) -> Result<String, String> {
+    if !crate::shell_view::open_project_trusted(&app) {
+        return Err(String::from("Trust this project before compacting it: git runs the programs its repository's settings name."));
+    }
     let path = repo_path(&app, &repo)?;
     let held = Working::take(&path)?;
     let os = crate::os::of(&app);
     let vars = super::project_env::for_open_project(&app);
     let (before, after) = tokio::task::spawn_blocking(move || -> Result<(u64, u64), String> {
         let _held = held;
-        let git_dir = Repository::open(&path).map_err(|e| e.to_string())?.path().to_path_buf();
+        let git_dir = crate::common::open_repo(&path).map_err(|e| e.to_string())?.path().to_path_buf();
         let before = folder_size(&git_dir);
         let dir = path;
         for args in [vec!["reflog", "expire", "--expire=now", "--all"], vec!["gc", "--prune=now", "--quiet"]] {
@@ -385,7 +391,7 @@ pub(crate) async fn git_force_push(app: AppCtx, repo: String) -> Result<String, 
     let held = Working::take(&path)?;
     tokio::task::spawn_blocking(move || -> Result<String, String> {
         let _held = held;
-        let repository = Repository::open(&path).map_err(|e| e.to_string())?;
+        let repository = crate::common::open_repo(&path).map_err(|e| e.to_string())?;
         let mut remote = repository.find_remote("origin").map_err(|_| String::from("This repository has no remote named origin."))?;
         let mut specs = Vec::new();
         for r in repository.references().map_err(|e| e.to_string())?.flatten() {
@@ -584,9 +590,18 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let repo = Repository::init(&root).unwrap();
         commit(&repo, &[("a.txt", b"a")], &[], "Start");
-        app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = root.to_string_lossy().into_owned();
+        {
+            let mut open = app.state::<crate::datatypes::CurrentProject>().lock().unwrap();
+            open.id = String::from("p1");
+            open.path = root.to_string_lossy().into_owned();
+        }
         let played = crate::os::play(&app);
         played.program("git", |_| 0);
+        // (Not until the project is trusted: git runs what the repository's settings name)
+        assert!(git_compact(app.clone(), String::new()).await.unwrap_err().starts_with("Trust this project"));
+        assert!(played.calls_of("git").is_empty());
+        let trusted = json!([root.to_string_lossy()]);
+        app.state::<crate::datatypes::SharedAppData>().lock().unwrap().data.insert(crate::services::page_scripts::TRUSTED_PROJECTS.into(), trusted);
         let said = git_compact(app.clone(), String::new()).await.unwrap();
         assert!(said.starts_with("Compacted:"), "{said}");
         let calls = played.calls_of("git");

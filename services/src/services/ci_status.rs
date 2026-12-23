@@ -10,7 +10,6 @@ use crate::prelude::*;
 use crate::services::git_controller::{
     Pat, credentials_for, find_git_repos, other_project_values, selected_repo,
 };
-use git2::Repository;
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -401,12 +400,27 @@ const RESPONSE_MOST: usize = 8 * 1024 * 1024;
 const RECHECK: Duration = Duration::from_secs(60);
 const CACHE_LIMIT: usize = 500;
 
-/// When each commit's result was found, and the result, by server, repo, and commit.
-type CiCache = HashMap<String, (Instant, Option<CiStatus>)>;
+/// How long to wait before asking again about a commit still without runs once `SOON` has passed: most such
+/// repositories have no CI at all (2026-12-22: each was asked about every minute for as long as the app ran).
+const RECHECK_NONE: Duration = Duration::from_secs(15 * 60);
+const SOON: Duration = Duration::from_secs(10 * 60);
+
+/// What a CI server said of a commit: when it was asked first and last, whether with a token, and its answer.
+struct Asked {
+    first: Instant,
+    last: Instant,
+    with_token: bool,
+    status: Option<CiStatus>,
+}
+
+/// Each commit's result, by server, repo, and commit.
+type CiCache = HashMap<String, Asked>;
 static CACHE: LazyLock<Mutex<CiCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn is_fresh(status: &Option<CiStatus>, age: Duration) -> bool {
+/// Whether a result found `age` ago still stands, its commit first asked about `known` before that.
+fn is_fresh(status: &Option<CiStatus>, age: Duration, known: Duration) -> bool {
     match status {
+        None if known >= SOON => age < RECHECK_NONE,
         Some(CiStatus {
             state: CiState::Success | CiState::Failure,
             ..
@@ -422,25 +436,31 @@ async fn cached_status(
     token: Option<String>,
 ) -> Option<CiStatus> {
     let key = format!("{}@{}", server.key(), sha);
+    let with_token = token.is_some();
+    let mut first = Instant::now();
     if let Ok(cache) = CACHE.lock()
-        && let Some((when, status)) = cache.get(&key)
-        && is_fresh(status, when.elapsed())
+        && let Some(asked) = cache.get(&key)
+        // (A token given since can show runs that couldn't be seen without it)
+        && asked.with_token == with_token
     {
-        return status.clone();
+        if is_fresh(&asked.status, asked.last.elapsed(), asked.last - asked.first) {
+            return asked.status.clone();
+        }
+        first = asked.first;
     }
     let status = server.fetch(os, sha, token).await;
     if let Ok(mut cache) = CACHE.lock() {
         if cache.len() >= CACHE_LIMIT {
             cache.clear();
         }
-        cache.insert(key, (Instant::now(), status.clone()));
+        cache.insert(key, Asked { first, last: Instant::now(), with_token, status: status.clone() });
     }
     status
 }
 
 /// The server for a repo's origin, and the commit its branch last pushed: the tip of the branch it tracks.
 fn pushed_commit(path: &Path) -> Option<(CiServer, String)> {
-    let repository = Repository::open(path).ok()?;
+    let repository = crate::common::open_repo(path).ok()?;
     let remote = repository.find_remote("origin").ok()?;
     let server = CiServer::from_remote_url(remote.url().ok()?)?;
     let head = repository.head().ok()?;
@@ -624,6 +644,7 @@ pub(crate) async fn repos_ci_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use git2::Repository;
 
     /// Results given for a recording are what every project's CI reads as, and no server is asked (the project's
     /// remote is GitHub's, which would otherwise be).
@@ -861,11 +882,16 @@ mod tests {
             })
         };
         let long = RECHECK * 10;
-        assert!(is_fresh(&status(CiState::Success), long));
-        assert!(is_fresh(&status(CiState::Failure), long));
-        assert!(!is_fresh(&status(CiState::Running), long));
-        assert!(!is_fresh(&None, long));
-        assert!(is_fresh(&None, Duration::from_secs(1)));
+        assert!(is_fresh(&status(CiState::Success), long, long));
+        assert!(is_fresh(&status(CiState::Failure), long, long));
+        assert!(!is_fresh(&status(CiState::Running), long, long));
+        assert!(!is_fresh(&None, long, Duration::ZERO));
+        assert!(is_fresh(&None, Duration::from_secs(1), Duration::ZERO));
+        // (Runs start soon after a push: a commit without any for a while is asked about less often, not never)
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        assert!(!is_fresh(&None, minutes(2), minutes(5)));
+        assert!(is_fresh(&None, minutes(2), minutes(11)));
+        assert!(!is_fresh(&None, minutes(16), minutes(11)));
     }
 
     fn commit_file(repo: &Repository, name: &str, text: &str) -> git2::Oid {

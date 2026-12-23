@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy"
-version = "0.4.33"
+version = "0.4.34"
 description = "Stoic Dreams Task Proxy"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",
@@ -27,7 +27,6 @@ semver = "1"
 toml = "1"
 fabric_yaml = "0.1"
 url = "2"
-postcard = "1.1"
 keyring = { version = "4.2", features = [
     "apple-native-keyring-store",
     "windows-native-keyring-store",
@@ -35,10 +34,10 @@ keyring = { version = "4.2", features = [
 ] }
 tokio = { version = "1.44", features = ["full"] }
 aes-gcm = "0.11.1"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 secrecy = { version = "0.10", features = ["serde"] }
 rand = "0.10"
 hex = "0.4"
-thiserror = "2.0"
 sha2 = "0.11"
 uuid = { version = "1.16", features = ["v4", "v7"] }
 base64 = "0.23.1"

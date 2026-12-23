@@ -18,8 +18,8 @@ BeforeAll {
         Copy-Item (Join-Path $Scripts 'Notices.ps1') (Join-Path $dir 'PowerShell' 'Notices.ps1')
         New-Item -ItemType Directory -Path (Join-Path $dir 'tools') | Out-Null
         Copy-Item (Join-Path $Root 'tools' 'notices') (Join-Path $dir 'tools' 'notices') -Recurse
-        Write-File $dir 'Docs/LICENSE-MIT' "MIT License`n`nCopyright (c) Stoic Dreams`n"
-        Write-File $dir 'Docs/LICENSE-APACHE' (Read-File $Root 'Docs/LICENSE-APACHE')
+        Write-File $dir 'LICENSE-MIT' "MIT License`n`nCopyright (c) Stoic Dreams`n"
+        Write-File $dir 'LICENSE-APACHE' (Read-File $Root 'LICENSE-APACHE')
         Write-File $dir 'Cargo.toml' "[workspace]`nmembers = [`"services`", `"native`"]`nresolver = `"2`"`n"
         Write-File $dir 'services/Cargo.toml' (Get-Crate 'taskproxy' 'MIT OR Apache-2.0' "[dependencies]`ne = { path = `"../deps/e`" }`n")
         Write-File $dir 'native/Cargo.toml' (Get-Crate 'taskproxy-native' 'MIT OR Apache-2.0' "[dependencies]`ntaskproxy = { path = `"../services`" }`na = { path = `"../deps/a`" }`nb = { path = `"../deps/b`" }`n`n[dev-dependencies]`nc = { path = `"../deps/c`" }`n")

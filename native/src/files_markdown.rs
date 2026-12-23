@@ -50,20 +50,46 @@ fn page_of(text: &str) -> Rc<PagePreview> {
         if kept.len() >= MOST_KEPT {
             kept.clear();
         }
-        let page = page_format::parse(text);
-        let segments = page
-            .segments
-            .iter()
-            .map(|segment| {
-                let (kind, inner) = crate::pages::kind_of(segment);
-                let parts = if kind == 0 { crate::pages::parts(&inner) } else { Vec::new() };
-                (kind, segment.clone(), parts)
-            })
-            .collect();
-        let read = Rc::new(PagePreview { title: page.title, subtitle: page.subtitle, segments });
+        let read = Rc::new(read_page(text));
         kept.insert(text.to_string(), read.clone());
         read
     })
+}
+
+fn read_page(text: &str) -> PagePreview {
+    let page = page_format::parse(text);
+    let segments = page
+        .segments
+        .iter()
+        .map(|segment| {
+            let (kind, inner) = crate::pages::kind_of(segment);
+            let parts = if kind == 0 { crate::pages::parts(&inner) } else { Vec::new() };
+            (kind, segment.clone(), parts)
+        })
+        .collect();
+    PagePreview { title: page.title, subtitle: page.subtitle, segments }
+}
+
+impl PagePreview {
+    /// Its prose in order, which its tasks are in.
+    fn prose(&self) -> Vec<&str> {
+        let parts = self.segments.iter().flat_map(|(_, _, parts)| crate::pages::every_part(parts));
+        parts.filter_map(|part| if let crate::pages::Part::Prose(prose) = part { Some(prose.as_str()) } else { None }).collect()
+    }
+}
+
+/// How a markdown file that isn't a page is read, its links from `base`.
+fn file_reading(base: Option<&str>) -> Reading<'_> {
+    Reading { joined: true, front_matter: true, base }
+}
+
+/// `text`, the markdown file at `path`, with its task number `task` (as `preview_ui` numbers them inside
+/// `webui_md::with_tasks`) ticked or unticked.
+pub fn toggle_task(path: &str, text: &str, task: usize) -> Option<String> {
+    if !is_page(path) {
+        return webui_md::toggle_prose_task(text, task, file_reading(None));
+    }
+    fabric_ui::widgets::toggle_task_read(text, task, |text| read_page(text).prose().into_iter().flat_map(|prose| webui_md::prose_tasks(prose, Reading::WEB)).collect())
 }
 
 /// Draws `text`, a markdown file at `path`, rendered (`key` naming its scroll place and tabs chosen). A link clicked
@@ -73,17 +99,17 @@ pub fn preview_ui(ui: &mut Ui, key: &str, path: &str, text: &str) -> Option<Stri
     let mut clicked = None;
     ui.scroll_area(("markdown-preview", key), f32::INFINITY, |ui| {
         clicked = if is_page(path) {
-            page_ui(ui, key, text, &base)
+            let page = page_of(text);
+            webui_md::with_tasks_of(text, page.prose(), |prose| webui_md::prose_tasks(prose, Reading::WEB).len(), || page_ui(ui, key, &page, &base))
         } else {
-            webui_md::prose_ui(ui, key, text, Reading { joined: true, front_matter: true, base: Some(&base) })
+            webui_md::prose_ui(ui, key, text, file_reading(Some(&base)))
         };
     });
     clicked
 }
 
 /// A page file as the page view shows it: its title and subtitle, then its segments, each read as Web UI's markdown.
-fn page_ui(ui: &mut Ui, key: &str, text: &str, base: &str) -> Option<String> {
-    let page = page_of(text);
+fn page_ui(ui: &mut Ui, key: &str, page: &PagePreview, base: &str) -> Option<String> {
     let reading = Reading { base: Some(base), ..Reading::WEB };
     let mut clicked = None;
     if !page.title.is_empty() {
@@ -188,14 +214,26 @@ fn part_ui(ui: &mut Ui, key: &str, part: &crate::pages::Part, reading: Reading) 
 
 impl Files {
     /// A markdown file drawn from its text as it is in the editor (`preview_ui`), its links opened: the web's in the
-    /// browser, the project's files in Files.
+    /// browser, the project's files in Files. A task ticked in it is an edit of the file's text, saved and undone as
+    /// one typed is.
     pub(super) fn markdown_ui(&mut self, ui: &mut Ui, at: usize) {
         let tab = &mut self.tabs[at];
         let Some(text) = tab.text_now() else {
             return;
         };
         let path = tab.path.clone();
-        let clicked = preview_ui(ui, &format!("files:{path}"), &path, &text);
+        // (A file only shown, as one too large to edit, keeps its boxes as they are)
+        let editable = tab.editor.as_ref().is_some_and(|editor| !editor.read_only);
+        let mut draw = || preview_ui(ui, &format!("files:{path}"), &path, &text);
+        let (clicked, ticked) = if editable { webui_md::with_tasks(draw) } else { (draw(), None) };
+        if let Some(now) = ticked.and_then(|t| toggle_task(&path, &text, t.task))
+            && let Some(editor) = tab.editor.as_mut()
+        {
+            editor.apply_edit(vec![super::change_between(&text, &now)], Vec::new(), 0.0);
+            tab.dirty = now != tab.saved;
+            self.unsynced = Some(std::time::Instant::now());
+            self.wake_after(super::DRAFT_DELAY);
+        }
         match clicked.and_then(|url| preview::link_target(&path, &url)) {
             Some(Ok(url)) => self.call("open_url", serde_json::json!({ "url": url }), |result| match result {
                 Ok(_) => Incoming::Wake,
@@ -213,6 +251,24 @@ mod tests {
     use fabric_ui::{Harness, Role};
 
     const PAGE: &str = "---\ntitle: \"Dev Guide\"\nsubtitle: \"\"\n---\n\n### Run Project\n\n<!-- segment -->\n\nRun the app.\n\n<app-files data-path=\"src\"></app-files>\n<webui-dropdown label=\"Pick\" data-options=\"a,b\"></webui-dropdown>\n\n```pwsh\n./PowerShell/RunNative.ps1\nWrite-Host done\n```\n\n<!-- segment -->\n\n---\n\n<!-- segment -->\n\n<webui-alert variant=\"warning\">Careful now.</webui-alert>\n";
+
+    /// A task's box in a file's preview is said by its number in the file, a page's segments and tabs included, and
+    /// ticked where it's written.
+    #[test]
+    fn a_task_ticked_in_a_preview_is_ticked_in_the_file() {
+        let page = "---\ntitle: \"T\"\n---\n\n- [ ] One\n\n<!-- segment -->\n\n```sh\n- [ ] code\n```\n\n<!-- tabs -->\n<!-- tab: A -->\n- [ ] Two\n<!-- tab: B -->\n- [x] Three\n<!-- /tabs -->\n";
+        let readme = "---\ntitle: x\n---\n\n- [ ] One\n- [ ] Two\n- [x] Three\n";
+        for (path, text) in [(".taskproxy/pages/0a57.md", page), ("README.md", readme)] {
+            let mut harness = Harness::new_state(move |ui, seen: &mut Vec<usize>| seen.extend(webui_md::with_tasks(|| preview_ui(ui, "tick", path, text)).1.map(|t| t.task)), Vec::new());
+            harness.step();
+            for name in ["One", "Two", "Three"] {
+                harness.click(Role::CheckBox, name).step();
+            }
+            assert_eq!(harness.state(), &vec![0, 1, 2], "{path}");
+            assert_eq!(toggle_task(path, text, 1), Some(text.replace("[ ] Two", "[x] Two")));
+            assert_eq!(toggle_task(path, text, 2), Some(text.replace("[x] Three", "[ ] Three")));
+        }
+    }
 
     /// A page's tabs preview with every tab under its name, as the preview shows the whole page.
     #[test]

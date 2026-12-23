@@ -479,6 +479,8 @@ async fn keep(app: AppCtx, list: Services, target: super::runs::RunTarget, servi
         set(&app, &key, generation, "starting", "Starting.");
         // Watched while it runs
         let terminal = terminal_of(&service);
+        // Whether its line was seen in this run: it stays healthy once the line has scrolled out of the output kept
+        let mut said = false;
         loop {
             tokio::time::sleep(WATCH_EVERY).await;
             if !current(&app) {
@@ -488,7 +490,10 @@ async fn keep(app: AppCtx, list: Services, target: super::runs::RunTarget, servi
             if !running {
                 break;
             }
-            if healthy(&app, &service, &target.project_id).await {
+            let by_line = service.health.url.is_empty() && !service.health.line.is_empty();
+            let well = said || healthy(&app, &service, &target.project_id).await;
+            said = by_line && well;
+            if well {
                 set(&app, &key, generation, "healthy", "");
             } else {
                 let was = state(&app).0.lock().ok().and_then(|all| all.get(&key).map(|l| l.state)).unwrap_or("starting");
@@ -904,6 +909,40 @@ mod tests {
         // (Its run ended before the test does, as a run's output is read until then)
         until("its run ended", || !app.state::<super::super::runs::Runs>().lock().unwrap().running("p1").iter().any(|t| t.starts_with("Service: "))).await;
         drop(held);
+    }
+
+    /// A service healthy by a line it printed stays healthy in that run once the line has scrolled out of the output
+    /// kept: it was said to be failing after a while of printing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_service_healthy_by_its_line_stays_so_once_the_line_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, played, root) = project(dir.path()).await;
+        app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([root]));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        played.pwsh(move |mut call| {
+            call.print("listening now\n");
+            let _ = wait.lock().unwrap().recv();
+            for _ in 0..50 {
+                call.print(&"a line of the log\n".repeat(4096));
+            }
+            call.wait_until_ended();
+            0
+        });
+        let web = Service { health: Health { line: "listening now".into(), ..Default::default() }, ..service("web", &[]) };
+        services_save(&app, Services { services: vec![web.clone()], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
+        services_start(app.clone(), None).await.unwrap();
+        let state = || services_status(&app).unwrap()["states"]["web"]["state"].clone();
+        until("healthy", || state() == "healthy").await;
+        go.send(()).unwrap();
+        let printed = || app.state::<super::super::runs::Runs>().lock().unwrap().output("p1", &terminal_of(&web), None, None).map(|o| o.data).unwrap_or_default();
+        until("its line gone", || !printed().contains("listening now")).await;
+        for _ in 0..10 {
+            tokio::time::sleep(WATCH_EVERY).await;
+            assert_eq!(state(), "healthy");
+        }
+        services_stop(app.clone(), None, None).await.unwrap();
+        until("its run ended", || !app.state::<super::super::runs::Runs>().lock().unwrap().running("p1").iter().any(|t| t.starts_with("Service: "))).await;
     }
 
     #[test]
