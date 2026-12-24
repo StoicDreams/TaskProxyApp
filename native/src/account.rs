@@ -51,7 +51,7 @@ pub struct Account {
 /// What Remote Connections is, shown in its settings' place while signed out.
 pub const REMOTE_EXPLAINED: [&str; 4] = [
     "Remote Connections lets you use this computer's Task Proxy from a browser on www.taskproxy.com, or from another of your computers running Task Proxy.",
-    "Each browser or computer asks first, and connects only once you approve it here, after checking the code it shows. You choose what each may do: View, Work, or Commit.",
+    "A browser signed in to your account connects without asking. Another computer asks first, and connects only once you approve it here, after checking the code it shows. You choose what each may do: View, Work, or Commit.",
     "Variables can sync between your computers too. Their values pass only directly between your computers, never through Stoic Dreams' servers.",
     "It needs a Stoic Dreams account, signed in on each computer and browser.",
 ];

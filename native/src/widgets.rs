@@ -318,7 +318,12 @@ pub fn small<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn badge(ui: &mut Ui, text: &str, theme: &str) -> Response {
     let t = ui.theme().clone();
     let (bg, ink) = filled(ui, theme).unwrap_or((t.accent, text_on(t.accent)));
-    let galley = ui.layout_text(text, t.text_size, None);
+    // (Longer than a whole row, it wraps: 2026-12-23, in a phone's width it ran past the page's edge)
+    let whole = (ui.max_rect().width() - 10.0).max(40.0);
+    let mut galley = ui.layout_text(text, t.text_size, None);
+    if galley.size.x > whole {
+        galley = ui.layout_text(text, t.text_size, Some(whole));
+    }
     let rect = ui.allocate(vec2(galley.size.x + 10.0, galley.size.y + 2.0));
     ui.paint_rect(rect, bg, t.radius);
     ui.paint_galley(vec2(rect.min.x + 5.0, rect.min.y + 1.0), &galley, ink);
@@ -1356,6 +1361,22 @@ pub fn progress_bar(ui: &mut Ui, done: f32, label: &str, theme: &str) -> Respons
 mod tests {
     use super::*;
     use fabric_ui::Harness;
+
+    /// A badge longer than its row wraps in it, and one that fits is one line as before (2026-12-23: the Git
+    /// Controller's sync status ran past a phone's page).
+    #[test]
+    fn a_badge_longer_than_its_row_wraps_in_it() {
+        const LONG: &str = "No remote tracking branch set. Publish this branch to synchronize.";
+        let mut h = Harness::new(|ui| {
+            badge(ui, "Short", "danger");
+            badge(ui, LONG, "danger");
+        });
+        h.set_size(vec2(300.0, 300.0)).step();
+        let (short, long) = (h.get(Role::Label, "Short").rect, h.get(Role::Label, LONG).rect);
+        assert!(long.max.x <= 300.0 && long.height() > short.height() * 1.5, "{short:?} {long:?}");
+        h.set_size(vec2(900.0, 300.0)).step();
+        assert_eq!(h.get(Role::Label, LONG).rect.height(), short.height());
+    }
 
     /// An alert shown above a field being typed in leaves its focus, so every key goes into it (2026-12-21: only the
     /// first letter of a page's title was kept). The same words said twice are two alerts, each closed by its own Close.

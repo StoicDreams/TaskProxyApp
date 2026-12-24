@@ -36,6 +36,8 @@ const PAD: f32 = 8.0;
 /// The changed files' share of the commit panes (the web one's `minmax(320px, 2fr) 3fr`), and the least they take.
 const LIST_SHARE: f32 = 0.4;
 const LIST_MIN: f32 = 320.0;
+/// The least the chosen file's changes take beside them: with less, the two show one at a time.
+const DIFF_MIN: f32 = 200.0;
 /// The least height the changed files are given, below the message, tickets and Commit.
 const FILES_MIN_H: f32 = 160.0;
 /// The repo picker's least width beside the toolbar's buttons (narrower, the buttons go under it), and its most.
@@ -255,6 +257,8 @@ pub struct Git {
     message_changed: Option<Instant>,
     /// How wide the Queue and Sync after commit switches drew last, to place them just left of Commit.
     switches_w: f32,
+    /// A changed file was chosen since the last frame: where only one pane fits, its changes show.
+    show_changes: bool,
     /// The newest ask for the changes, their line counts, the remote's state and the file's sides (`Incoming::Changes`).
     changes_load: u64,
     stats_load: u64,
@@ -638,6 +642,7 @@ impl Git {
             message: String::new(),
             message_changed: None,
             switches_w: 0.0,
+            show_changes: false,
             changes_load: 0,
             stats_load: 0,
             remote_load: 0,
@@ -2069,6 +2074,28 @@ impl Git {
         // (Below what's drawn above it: 2026-12-04, from the page's top, it was drawn over them)
         let area = Rect::from_min_max(ui.cursor(), ui.max_rect().max);
         ui.reserve(area);
+        let show_changes = std::mem::take(&mut self.show_changes);
+        if area.width() < LIST_MIN + PAD + DIFF_MIN {
+            use fabric_ui::widgets::{SplitOptions, SplitPane};
+            let mut both = ui.child_ui(area, Direction::Vertical);
+            if show_changes {
+                both.show_split_pane("commit-split", SplitPane::Second);
+            }
+            let options = SplitOptions::horizontal("The commit and the file's changes", LIST_MIN).min(LIST_MIN, DIFF_MIN).alone_first(SplitPane::First);
+            let git = std::cell::RefCell::new(self);
+            both.split_collapsing(
+                "commit-split",
+                options,
+                ("Commit", "Changes"),
+                true,
+                |ui| {
+                    let room = ui.max_rect().height();
+                    ui.scroll_area("commit-side", room, |ui| git.borrow_mut().commit_side_ui(ui, room));
+                },
+                |ui| git.borrow_mut().preview_ui(ui),
+            );
+            return;
+        }
         let list_w = ((area.width() - PAD) * LIST_SHARE).max(LIST_MIN).min(area.width());
         let list = Rect::from_min_max(area.min, vec2(area.min.x + list_w, area.max.y));
         let preview = Rect::from_min_max(vec2(list.max.x + PAD, area.min.y), area.max);
@@ -2347,6 +2374,7 @@ impl Git {
             self.select(&path);
         }
         if let Some(path) = chosen {
+            self.show_changes = true;
             self.select(&path);
         }
         if let Some(change) = revert_change {
@@ -2450,6 +2478,7 @@ impl Git {
     /// Opens search's result in a changed file: the line (from 0, in the file now) its diff is scrolled to, and what
     /// it `found` marked there. Call after `select`.
     pub fn show_found(&mut self, path: &str, line: usize, found: fabric_ui::widgets::Found) {
+        self.show_changes = true;
         self.found = Some(DiffFound { path: path.to_string(), line, found, revealed: false, revealed_in: None, marked: 0 });
     }
 
@@ -3555,6 +3584,31 @@ mod tests {
         let status = harness.all(Role::Label).into_iter().find(|n| n.label == "Sync Status:").expect("the sync status").rect;
         let badge = harness.all(Role::Label).into_iter().find(|n| n.rect.min.x > status.max.x - 1.0 && n.rect.min.y < status.max.y && n.rect.max.y > status.min.y);
         assert!(badge.is_some(), "the status's badge beside it");
+    }
+
+    /// In a phone's width the commit and the chosen file's changes show one at a time, the changes once a file is
+    /// chosen, and the sync status wraps in the page (2026-12-23: the changes were a sliver at the edge, and the
+    /// status ran past it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phones_width_shows_the_commit_or_a_files_changes_whole() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        harness.set_size(vec2(376.0, 900.0));
+        until(&git, &mut harness, |g| g.remote.is_some() && g.changes.len() == 2 && g.sides.is_some()).await;
+        harness.steps(2);
+        assert!(harness.tree().find_label("Commit Message").is_some(), "the commit first: {}", harness.tree().dump());
+        assert!(harness.query(Role::Button, "Open in Files").is_none(), "a file read on its own doesn't take the commit's place");
+        let status = harness.all(Role::Label).into_iter().find(|n| n.label.starts_with("No remote")).expect("the sync status").rect;
+        assert!(status.max.x <= 376.0, "in the page: {status:?}");
+        git.borrow_mut().show_found("new.txt", 1, fabric_ui::widgets::Found::default());
+        harness.steps(2);
+        assert!(harness.query(Role::Button, "Open in Files").is_some(), "the changes: {}", harness.tree().dump());
+        assert!(harness.tree().find_label("Commit Message").is_none());
+        harness.click(Role::Button, "Commit").steps(2);
+        assert!(harness.tree().find_label("Commit Message").is_some(), "back at the commit: {}", harness.tree().dump());
+        // Wide again, both
+        harness.set_size(vec2(1200.0, 900.0)).steps(2);
+        assert!(harness.tree().find_label("Commit Message").is_some() && harness.query(Role::Button, "Open in Files").is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]

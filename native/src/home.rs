@@ -580,8 +580,10 @@ impl Home {
         let theme = ui.theme().clone();
         let width = ui.available_width();
         let start = ui.cursor();
-        let tabs_w = 220.0_f32.min(width * 0.3);
-        let content_w = (width - tabs_w - 12.0).max(200.0);
+        // (In a phone's width the tabs are in rows over what they show, each as wide as its name)
+        let narrow = width < crate::shell::PHONE_W;
+        let tabs_w = if narrow { width } else { 220.0_f32.min(width * 0.3) };
+        let content_w = if narrow { width } else { (width - tabs_w - 12.0).max(200.0) };
         let tabs = Rect::from_min_size(start, vec2(tabs_w, 10_000.0));
         let shown: Vec<usize> = (0..TABS.len()).filter(|at| self.tab_shown(TABS[*at].0, open.is_some())).collect();
         let mut chosen = tab_kept(&self.tab_value());
@@ -589,29 +591,32 @@ impl Home {
             chosen = 0;
         }
         let content_w = if TABS[chosen].0 == "Projects" { content_w } else { content_w.min(SETTINGS_W) };
-        let content = Rect::from_min_size(vec2(start.x + tabs_w + 12.0, start.y), vec2(content_w, 10_000.0));
-        let mut t = ui.child_ui(tabs, Direction::Vertical);
+        let mut t = ui.child_ui(tabs, if narrow { Direction::Horizontal { wrap: true } } else { Direction::Vertical });
         for (at, (name, icon)) in shown.iter().map(|at| (*at, TABS[*at])) {
             let theme_name = if at == chosen { "active" } else { "primary" };
             let bg = crate::widgets::color(&t, theme_name).unwrap_or(theme.accent);
-            let rect = t.allocate(vec2(tabs_w, theme.row_height + 14.0));
+            let side = theme.text_size * 1.3;
+            let g = t.layout_text(name, theme.text_size * 1.05, None);
+            let rect = t.allocate(if narrow { vec2((22.0 + side + g.size.x + 14.0).min(tabs_w), theme.row_height + 8.0) } else { vec2(tabs_w, theme.row_height + 14.0) });
             let id = t.make_id(("settings-tab", at));
             let r = t.interact(rect, id, Sense::CLICK);
             t.paint_rect(rect, if r.hovered { fabric_ui::widgets::mix(bg, Color::WHITE, 0.85) } else { bg }, theme.radius * 2.0);
             let ink = crate::widgets::text_on(bg);
-            let side = theme.text_size * 1.3;
             crate::icons::paint(&mut t, icon, Rect::from_min_size(vec2(rect.min.x + 14.0, rect.center().y - side / 2.0), vec2(side, side)), ink);
-            let g = t.layout_text(name, theme.text_size * 1.05, None);
             t.paint_galley(vec2(rect.min.x + 22.0 + side, rect.center().y - g.size.y / 2.0), &g, ink);
             t.access(&r, Role::Tab, name).selected = Some(at == chosen);
             if r.clicked() && at != chosen {
                 chosen = at;
                 self.show_tab(name);
             }
-            t.add_space(4.0);
+            if !narrow {
+                t.add_space(4.0);
+            }
         }
         let tabs_used = t.used_rect();
         drop(t);
+        let at = if narrow { vec2(start.x, tabs_used.max.y + 12.0) } else { vec2(start.x + tabs_w + 12.0, start.y) };
+        let content = Rect::from_min_size(at, vec2(content_w, 10_000.0));
         let mut c = ui.child_ui(content, Direction::Vertical);
         self.note_ui(&mut c, "tab");
         match TABS[chosen.min(TABS.len() - 1)].0 {
@@ -1411,6 +1416,26 @@ mod tests {
         assert_eq!(home.borrow().notes["convert"], (String::from("Updated 1 page to the current page format.\nSite: 1 page"), "success"));
         harness.step();
         assert!(harness.query(Role::Button, "Update All Pages").is_some(), "it can be run again");
+    }
+
+    /// In a phone's width the settings' tabs are in rows over what they show, which has the whole width (2026-12-23:
+    /// beside it, both were cut).
+    #[test]
+    fn a_phones_width_has_the_tabs_over_their_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        taskproxy::shell_view::testing::remember_project(&app, "Site", &dir.path().join("site").to_string_lossy());
+        let mut home = Home::new(app, Arc::new(|| {}));
+        let mut harness = fabric_ui::Harness::new(move |ui| home.ui(ui));
+        harness.set_size(vec2(1200.0, 1500.0)).steps(2);
+        harness.click(Role::Tab, "Danger").steps(2);
+        let tabs = |h: &fabric_ui::Harness| h.all(Role::Tab).into_iter().map(|n| n.rect).collect::<Vec<_>>();
+        let button = |h: &fabric_ui::Harness| h.get(Role::Button, "Update All Pages").rect;
+        assert!(tabs(&harness).iter().all(|t| t.max.x <= button(&harness).min.x), "beside them when wide");
+        harness.set_size(vec2(376.0, 1500.0)).steps(2);
+        let (all, at) = (tabs(&harness), button(&harness));
+        assert!(all.iter().all(|t| t.max.y <= at.min.y && t.max.x <= 376.0), "over it: {all:?} {at:?}");
+        assert!(all.windows(2).any(|t| t[0].min.y == t[1].min.y), "in rows: {all:?}");
     }
 
     /// Enter in a project's new name renames it, as its button does (2026-12-23: it did nothing).

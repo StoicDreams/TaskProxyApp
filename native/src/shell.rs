@@ -71,9 +71,16 @@ const HELP_BUTTONS_W: f32 = 84.0;
 /// The space between the page's edges and what it shows: across, and above and below.
 const PAGE_PAD: (f32, f32) = (16.0, 10.0);
 
+/// The same where the page is a phone's width or less.
+const PAGE_PAD_PHONE: (f32, f32) = (8.0, 6.0);
+
+/// A window drawn whole that's narrower than this (a phone's browser) shows one thing at a time: the page or Tools
+/// across all of it, and a bar of the few buttons used most, the rest of them in the start menu.
+pub const PHONE_W: f32 = 600.0;
+
 /// Where a page's content goes in the page's area: `PAGE_PAD` in from each edge.
 pub fn page_inner(page: Rect) -> Rect {
-    let (x, y) = PAGE_PAD;
+    let (x, y) = if page.width() < PHONE_W { PAGE_PAD_PHONE } else { PAGE_PAD };
     Rect::from_min_max(page.min + vec2(x, y), vec2((page.max.x - x).max(page.min.x + x), (page.max.y - y).max(page.min.y + y)))
 }
 const HELP_CORNER: f32 = 18.0;
@@ -186,6 +193,24 @@ pub fn bottom_layout(width: f32, count: usize) -> BottomLayout {
         buttons.push(vec2(4.0 + LOGO_SIDE + 4.0 + col as f32 * LINK_CELL, top + row as f32 * LINK_CELL));
     }
     BottomLayout { buttons, logo: vec2(4.0, top), height: top + LOGO_SIDE }
+}
+
+/// `bottom_layout` in rows across the whole width, with no logo: the start menu's on a phone, whose logo is the bar's.
+fn bottom_rows(width: f32, count: usize) -> BottomLayout {
+    let in_row = ((width - 8.0) / LINK_CELL).floor().max(1.0) as usize;
+    let rows = count.div_ceil(in_row);
+    let left = ((width - count.min(in_row) as f32 * LINK_CELL) / 2.0).max(4.0);
+    let buttons = (0..count).map(|i| vec2(left + (i % in_row) as f32 * LINK_CELL, (i / in_row) as f32 * LINK_CELL)).collect();
+    BottomLayout { buttons, logo: Vec2::ZERO, height: rows as f32 * LINK_CELL }
+}
+
+/// Which of the bar's buttons to draw (`Shell::bar_buttons_ui`): all of them, or on a phone the ones its bar has room
+/// for and the rest, in the start menu.
+#[derive(Clone, Copy, PartialEq)]
+enum BarButtons {
+    All,
+    Most,
+    Rest,
 }
 
 /// The Tools drawer's tabs: id, label, icon, and the native screen (None: drawn by the page's Tools for now).
@@ -630,6 +655,13 @@ pub struct Shell {
     /// The window is being drawn whole (`window_ui`): floating drawers are popup areas there, which come and go by
     /// themselves.
     whole: bool,
+    /// The window is drawn whole and narrower than `PHONE_W`. The drawers' saved places are the computer's: nothing
+    /// done on a phone changes them.
+    phone: bool,
+    /// The height the start menu's buttons and favorites took on a phone, as last drawn.
+    phone_menu_h: f32,
+    /// The page Tools opened over on a phone.
+    phone_tools_over: Option<(String, Option<NativePage>)>,
     /// The drawers' sides and the Tools width were read from the app's data (`app-drawer-nav`, `app-drawer-shared`,
     /// as the web app keeps them).
     drawers_restored: bool,
@@ -758,6 +790,9 @@ impl Shell {
             tools_left: false,
             nav_docked: true,
             tools_docked: false,
+            phone: false,
+            phone_menu_h: 92.0,
+            phone_tools_over: None,
             tools_icons: false,
             plugins_tab_for: String::new(),
             tools_dock_on_open: false,
@@ -985,8 +1020,13 @@ impl Shell {
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(ui, &self.app);
         self.alerts_follow_project();
+        self.phone = size.x < PHONE_W;
         self.restore_drawers();
         let top = title_bar_top(&self.app);
+        if self.phone {
+            self.phone_ui(ui, size, top);
+            return;
+        }
         let laid = |shell: &Self| {
             let l = layout_docked(size, shell.nav_open.then_some(shell.nav_w), shell.panel.is_some().then_some(shell.tools_w), shell.nav_right, shell.tools_left, shell.nav_docked, shell.tools_docked);
             if top { bar_on_top(l) } else { l }
@@ -1028,6 +1068,40 @@ impl Shell {
                 self.nav_ui(ui);
                 ui.area_motion(Motion::slide(vec2(out, 0.0)));
             });
+        }
+        self.whole = false;
+    }
+
+    /// `window_ui` on a phone: the page across the whole window with the bar under it (or over it, `top`), and Tools
+    /// over the page while it's open. The nav is the start menu, whatever it is on the computer.
+    fn phone_ui(&mut self, ui: &mut Ui, size: Vec2, top: bool) {
+        let l = layout_docked(size, None, None, false, false, true, true);
+        let l = if top { bar_on_top(l) } else { l };
+        self.whole = true;
+        self.window_size = Some(size);
+        self.floating = if self.panel.is_some() { vec![l.page] } else { Vec::new() };
+        if self.shows_native() {
+            self.native_page_ui(&mut ui.child_ui(l.page, Direction::Vertical));
+        }
+        self.favorites_ui(&mut ui.child_ui(l.favorites, Direction::Vertical));
+        if self.panel.is_some() {
+            let shown = (self.page.path.clone(), self.native_page);
+            // (A page gone to since it opened, from it or by a key, is under it)
+            if self.phone_tools_over.get_or_insert_with(|| shown.clone()) != &shown {
+                self.set_panel(None);
+            }
+        }
+        if self.panel.is_none() {
+            self.phone_tools_over = None;
+        } else {
+            ui.floating_area("tools-floating", l.page, |ui| {
+                self.panel_ui(ui);
+                ui.area_motion(Motion::slide(vec2(0.0, l.page.height())));
+            });
+            // (Gone somewhere from it: closed in the next frame)
+            if self.phone_tools_over.as_ref().is_some_and(|over| *over != (self.page.path.clone(), self.native_page)) {
+                ui.request_repaint();
+            }
         }
         self.whole = false;
     }
@@ -1126,10 +1200,10 @@ impl Shell {
         if !ui.max_rect().contains(at) || except.is_some_and(|r| r.contains(at)) || self.floating.iter().any(|r| r.contains(at)) || ui.ctx().on_popup(at) {
             return;
         }
-        if !self.tools_docked && own != Some("tools") && self.panel.is_some() {
+        if (!self.tools_docked || self.phone) && own != Some("tools") && self.panel.is_some() {
             self.set_panel(None);
         }
-        if !self.nav_docked && own != Some("nav") && self.nav_open {
+        if !self.nav_docked && !self.phone && own != Some("nav") && self.nav_open {
             self.nav_open = false;
         }
         if own != Some("menu") {
@@ -1146,7 +1220,9 @@ impl Shell {
         // next opens (kept with the app, so that holds after a restart too)
         let (was_open, opens) = (self.panel.is_some(), panel.is_some());
         let mut changed = false;
-        if was_open && !opens && self.tools_docked {
+        if self.phone {
+            // (The computer's drawer stays as it is there)
+        } else if was_open && !opens && self.tools_docked {
             (self.tools_docked, self.tools_dock_on_open, changed) = (false, true, true);
         } else if !was_open && opens && self.tools_dock_on_open {
             (self.tools_docked, self.tools_dock_on_open, changed) = (true, false, true);
@@ -1266,7 +1342,7 @@ impl Shell {
         self.restore_help();
         self.help_pill = None;
         // (Detached, it shows in its own window, `help_window_ui`)
-        if self.help_detached {
+        if self.help_detached && !self.phone {
             self.help_grab = None;
             return;
         }
@@ -1294,6 +1370,9 @@ impl Shell {
         if open > 0.0 {
             self.help_grab = None;
             self.help_panel_ui(ui, (area, page), heading, &parts, open, pill);
+            return;
+        }
+        if self.phone {
             return;
         }
         self.help_pill = Some(pill);
@@ -1378,10 +1457,12 @@ impl Shell {
             let h = (page.height() * 0.7).max(min_h.min(page.height()));
             Rect::from_min_size(vec2(page.max.x - w - 16.0, page.min.y + 16.0), vec2(w, h))
         };
-        let mut kept = self.help_panel.map(|r| r.translate(area.min)).unwrap_or(default);
+        // (Over all of a phone's page, never moved or sized)
+        let mut kept = if self.phone { page } else { self.help_panel.map(|r| r.translate(area.min)).unwrap_or(default) };
         // Held by its header or corner, it's drawn where the pointer is this frame, never a frame behind it
         let input = ui.ctx().input();
         if open >= 1.0
+            && !self.phone
             && let (Some(p), true, Some((g, _))) = (input.pointer, input.primary.down, self.help_panel_grab)
         {
             kept = if self.help_panel_sizing {
@@ -1525,7 +1606,7 @@ impl Shell {
             self.help_panel_grab = None;
             self.save_help();
         }
-        if let Some(r) = place {
+        if let Some(r) = place.filter(|_| !self.phone) {
             let r = r.translate(vec2(-area.min.x, -area.min.y));
             // (Drawn where it went at once, not when the pointer next moves)
             if self.help_panel != Some(r) {
@@ -1533,7 +1614,7 @@ impl Shell {
             }
             self.help_panel = Some(r);
         }
-        if done {
+        if done && !self.phone {
             self.save_help();
         }
         if close {
@@ -1783,7 +1864,7 @@ impl Shell {
         let mut area = ui.child_ui(page, Direction::Vertical);
         // (The favorites bar's logo stands up over the page's bottom corner while the nav isn't docked open: what's at
         // the bottom of the page's scroll areas scrolls up clear of it)
-        area.ctx().set_covered_below((!self.nav_open).then_some(page.max.y - (LOGO_SIDE + 4.0 - FAVORITES_H)));
+        area.ctx().set_covered_below((!self.nav_open && !self.phone).then_some(page.max.y - (LOGO_SIDE + 4.0 - FAVORITES_H)));
         self.panes_ui(&mut area);
         area.ctx().set_covered_below(None);
         // (Another computer's screen with focus is sent every key)
@@ -1796,13 +1877,14 @@ impl Shell {
         // In the page's bottom right corner, wherever the title bar is, never over the bars around it (2026-12-11, one
         // covered the Tools button) nor the page's own buttons at its top right (2026-12-21, one covered Add Trigger),
         // and above the Help button and the logo when they're in that corner
-        let logo = (!self.nav_open && self.nav_right && !title_bar_top(&self.app)).then(|| {
+        let logo = (!self.nav_open && !self.phone && self.nav_right && !title_bar_top(&self.app)).then(|| {
             let side = vec2(LOGO_SIDE, LOGO_SIDE + 4.0 - FAVORITES_H);
             Rect::from_min_size(page.max - side, side)
         });
         let corner: Vec<Rect> = self.help_pill.into_iter().chain(logo).collect();
         // (With no room beside the drawers they wait, their time not counting, until one closes; Alerts lists them)
-        if let Some(area) = toast_area(page, &self.floating, &corner) {
+        // (Nor over a phone's start menu, which has no room beside it)
+        if let Some(area) = toast_area(page, &self.floating, &corner).filter(|_| !(self.phone && self.start_menu)) {
             ui.show_toasts_in(area, false);
         }
     }
@@ -2455,7 +2537,8 @@ impl Shell {
             self.tools_w = w;
         }
         // A docked drawer is always shown: it opens docked, on its first tool, as the web app started with it
-        if self.tools_docked && self.panel.is_none() {
+        // (On a phone it would cover the page)
+        if self.tools_docked && self.panel.is_none() && !self.phone {
             self.panel = Some(self.kept_tool().unwrap_or(Panel::Terminals));
         }
         // (The window places the drawers as they are now)
@@ -2515,47 +2598,19 @@ impl Shell {
         let bg = outer.theme().panel_bg;
         outer.paint_rect(full, bg, 0.0);
         // Its inner edge sizes it, dragged (kept with the app once let go)
-        // (Web UI's handle: 6px on the inner edge. Its line always shows, so it reads as something to drag)
-        let edge_x = if self.tools_left { full.max.x - 6.0 } else { full.min.x };
-        let edge = Rect::from_min_size(vec2(edge_x, full.min.y), vec2(6.0, full.height()));
-        let id = outer.make_id("tools-edge");
-        let drag = outer.interact(edge, id, Sense::DRAG);
-        // (The whole bar in a colour of its own, the theme's primary softened into the drawer's background, so it
-        // stands apart from what can't be dragged; full while hovered or held)
-        let primary = crate::widgets::color(outer, "primary").unwrap_or(outer.theme().accent);
-        let held = drag.hovered || drag.is_pointer_down;
-        let bar = if held { primary } else { bg.lerp(primary, 0.55) };
-        outer.paint_rect(edge, bar, 0.0);
-        if held {
-            outer.set_cursor_icon(fabric_ui::CursorIcon::ResizeHorizontal);
+        if !self.phone {
+            self.tools_edge_ui(outer, full, bg);
         }
-        // The width is where the pointer is from the drawer's outer edge, which stays put as it's sized, never the
-        // pointer's movement: the drawer's own area moves with its inner edge (GTK's), so movement in it isn't the
-        // pointer's, and a width past what the window has room for is drawn narrower than it's kept
-        let reach = outer.pointer().map(|p| if self.tools_left { p.x - full.min.x } else { full.max.x - p.x });
-        if drag.pressed {
-            self.tools_grab = reach.map(|reach| reach - full.width());
-        }
-        if let (Some(reach), Some(grab), false) = (reach, self.tools_grab, drag.pressed)
-            && (drag.is_pointer_down || drag.drag_released)
-        {
-            self.tools_w = (reach - grab).clamp(TOOLS_MIN_W, TOOLS_MAX_W);
-        }
-        if !drag.is_pointer_down {
-            self.tools_grab = None;
-        }
-        if drag.drag_released {
-            self.save_drawer("app-drawer-shared", if self.tools_left { "left" } else { "right" }, Some(self.tools_w));
-        }
-        outer.access(&drag, Role::Splitter, "Resize Tools");
-        let controls_h = 36.0;
+        let controls_h = if self.phone { 0.0 } else { 36.0 };
         // (Web UI's padding on both sides, inside the drag bar on its side)
-        let (pad_l, pad_r) = if self.tools_left { (12.0, 6.0 + 12.0) } else { (6.0 + 12.0, 12.0) };
+        let (pad_l, pad_r) = if self.phone { (PAGE_PAD_PHONE.0, PAGE_PAD_PHONE.0) } else if self.tools_left { (12.0, 6.0 + 12.0) } else { (6.0 + 12.0, 12.0) };
         let body = Rect::from_min_max(full.min + vec2(pad_l, 6.0), vec2(full.max.x - pad_r, full.max.y - controls_h));
         let mut inner = outer.child_ui_clipped(body, Direction::Vertical);
         let ui = &mut inner;
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Tools");
+            if !self.phone {
+                ui.heading("Tools");
+            }
             for (id, label, icon, panel) in TOOLS {
                 let shown = panel.is_some() && *panel == self.panel;
                 let count = match *id {
@@ -2584,11 +2639,16 @@ impl Shell {
             }
             // Web UI's tabs' toggle at the row's end: their names, or just their icons
             let (spec, label) = if self.tools_icons { ("expand", "Show tab names") } else { ("compress", "Show tabs as icons") };
-            ui.add_space((ui.available_width() - 34.0).max(0.0));
+            // (A phone's has no row of controls: its Close is here)
+            let ends = if self.phone { 34.0 + 30.0 + ui.theme().item_spacing.x } else { 34.0 };
+            ui.add_space((ui.available_width() - ends).max(0.0));
             let r = crate::icons::button(ui, spec, 30.0, label);
             ui.access(&r, Role::ToggleButton, label).selected = Some(self.tools_icons);
             if r.clicked() {
                 self.tools_icons = !self.tools_icons;
+            }
+            if self.phone && crate::icons::button(ui, "xmark", 30.0, "Close Tools").clicked() {
+                self.set_panel(None);
             }
         });
         ui.add_space(6.0);
@@ -2669,6 +2729,9 @@ impl Shell {
             None => {}
         }
         drop(inner);
+        if self.phone {
+            return;
+        }
         let controls = Rect::from_min_max(vec2(full.min.x, full.max.y - controls_h), full.max);
         let mut row = outer.child_ui(controls, Direction::Horizontal { wrap: false });
         let to = if self.tools_left { ("Set Tools to right", "drawer|rotate:-90") } else { ("Set Tools to left", "drawer|rotate:90") };
@@ -2690,6 +2753,43 @@ impl Shell {
         if crate::icons::button(&mut row, "xmark", 30.0, "Close Tools").clicked() {
             self.set_panel(None);
         }
+    }
+
+    /// The Tools drawer's inner edge (the drawer drawn at `full`, on `bg`), which sizes it.
+    fn tools_edge_ui(&mut self, outer: &mut Ui, full: Rect, bg: Color) {
+        // (Web UI's handle: 6px on the inner edge. Its line always shows, so it reads as something to drag)
+        let edge_x = if self.tools_left { full.max.x - 6.0 } else { full.min.x };
+        let edge = Rect::from_min_size(vec2(edge_x, full.min.y), vec2(6.0, full.height()));
+        let id = outer.make_id("tools-edge");
+        let drag = outer.interact(edge, id, Sense::DRAG);
+        // (The whole bar in a colour of its own, the theme's primary softened into the drawer's background, so it
+        // stands apart from what can't be dragged; full while hovered or held)
+        let primary = crate::widgets::color(outer, "primary").unwrap_or(outer.theme().accent);
+        let held = drag.hovered || drag.is_pointer_down;
+        let bar = if held { primary } else { bg.lerp(primary, 0.55) };
+        outer.paint_rect(edge, bar, 0.0);
+        if held {
+            outer.set_cursor_icon(fabric_ui::CursorIcon::ResizeHorizontal);
+        }
+        // The width is where the pointer is from the drawer's outer edge, which stays put as it's sized, never the
+        // pointer's movement: the drawer's own area moves with its inner edge (GTK's), so movement in it isn't the
+        // pointer's, and a width past what the window has room for is drawn narrower than it's kept
+        let reach = outer.pointer().map(|p| if self.tools_left { p.x - full.min.x } else { full.max.x - p.x });
+        if drag.pressed {
+            self.tools_grab = reach.map(|reach| reach - full.width());
+        }
+        if let (Some(reach), Some(grab), false) = (reach, self.tools_grab, drag.pressed)
+            && (drag.is_pointer_down || drag.drag_released)
+        {
+            self.tools_w = (reach - grab).clamp(TOOLS_MIN_W, TOOLS_MAX_W);
+        }
+        if !drag.is_pointer_down {
+            self.tools_grab = None;
+        }
+        if drag.drag_released {
+            self.save_drawer("app-drawer-shared", if self.tools_left { "left" } else { "right" }, Some(self.tools_w));
+        }
+        outer.access(&drag, Role::Splitter, "Resize Tools");
     }
 
     /// Opens the native screen the page asked for by its Tools id: Terminals on the terminal `id` of `project`
@@ -2917,11 +3017,12 @@ impl Shell {
     /// The bar's buttons, left to right in `ui`: a ticket's timer, Even Out Panes, Search, the environment and the
     /// VPN while a project is open, then Check for Updates, Save, the screen saver, Feedback and Tools; and the keys
     /// the keymap gives them, wherever focus is.
-    fn bar_buttons_ui(&mut self, ui: &mut Ui) {
+    fn bar_buttons_ui(&mut self, ui: &mut Ui, which: BarButtons) {
+        let (most, rest) = (which != BarButtons::Rest, which != BarButtons::Most);
         let project_open = shell_view::open_project(&self.app).is_some();
         let timing = crate::ticket_timer::kept(&self.app).is_some() || !crate::ticket_timer::entries(&self.app).is_empty();
         let split = project_open && self.panes.tree.panes().len() > 1;
-        if timing {
+        if timing && rest {
             let app = self.app.clone();
             self.timer.header_ui(ui, &app);
         }
@@ -2929,14 +3030,18 @@ impl Shell {
             self.alert(text, variant);
         }
         // Search, to the left of the environment's choice, while a project is open
-        if split && crate::icons::button_tip(ui, EVEN_OUT_ICON, 38.0, EVEN_OUT, "Even out the widths and heights of the page's panes").clicked() {
+        if split && which == BarButtons::All && crate::icons::button_tip(ui, EVEN_OUT_ICON, 38.0, EVEN_OUT, "Even out the widths and heights of the page's panes").clicked() {
             self.panes.tree.even_out();
         }
-        if project_open {
+        if project_open && most {
             let tip = crate::keys::tip(ui, "Search the project", "search.open");
-            if crate::icons::labeled_button(ui, "magnifying-glass|theme:info|fill|backing|bordered", 38.0, "Search", &tip).clicked() {
+            let icon = "magnifying-glass|theme:info|fill|backing|bordered";
+            let r = if self.phone { crate::icons::button_tip(ui, icon, 38.0, "Search", &tip) } else { crate::icons::labeled_button(ui, icon, 38.0, "Search", &tip) };
+            if r.clicked() {
                 self.search.toggle(None, None);
             }
+        }
+        if project_open && rest {
             self.environment_ui(ui);
             // The project's VPN, while it's connected or connecting
             if self.vpn.header_ui(ui) {
@@ -2949,13 +3054,16 @@ impl Shell {
         self.home.settings.auto_check(ui);
         let found = self.home.settings.updates_found();
         let (icon, label) = if found > 0 { (UPDATES_FOUND_ICON, format!("{found} update{} available", if found == 1 { "" } else { "s" })) } else { (UPDATE_ICON, String::from("Check for Updates")) };
-        let r = ui.add_enabled(!remote, |ui| crate::icons::button(ui, icon, 38.0, &label));
-        if found > 0 {
-            ui.badge(&r, found as u32);
-        }
-        if r.clicked() {
-            // (In a dialog over the page shown, offering what it found: 2026-12-07, it went to Settings instead)
-            self.home.settings.ask_for_updates();
+        if rest {
+            let r = ui.add_enabled(!remote, |ui| crate::icons::button(ui, icon, 38.0, &label));
+            if found > 0 {
+                ui.badge(&r, found as u32);
+            }
+            if r.clicked() {
+                // (In a dialog over the page shown, offering what it found: 2026-12-07, it went to Settings instead)
+                self.home.settings.ask_for_updates();
+                self.start_menu &= !self.phone;
+            }
         }
         // (No newer version, or no answer, is said in an alert: only an update found opens the dialog)
         if self.home.settings.ask.is_some() {
@@ -2966,21 +3074,33 @@ impl Shell {
         }
         // (Its tooltip says its keys as they're bound now)
         let save_tip = crate::keys::tip(ui, "Save", "save");
-        if crate::icons::button_tip(ui, SAVE_ICON, 38.0, "Save", &save_tip).clicked() {
+        if most && crate::icons::button_tip(ui, SAVE_ICON, 38.0, "Save", &save_tip).clicked() {
             self.core.save();
         }
         // The screen saver chosen in Settings, started now (on this computer, from a remote screen too)
         let saver = crate::screen_saver::Config::read(&shell_view::app_value(&self.app, crate::screen_saver::KEY)).saver;
-        if crate::icons::button_tip(ui, SAVER_ICON, 38.0, SAVER_BUTTON, &format!("Start the screen saver ({}) now", saver.label())).clicked() && !crate::screen_saver::start_now() {
+        if rest && crate::icons::button_tip(ui, SAVER_ICON, 38.0, SAVER_BUTTON, &format!("Start the screen saver ({}) now", saver.label())).clicked() && !crate::screen_saver::start_now() {
             self.alert(String::from("The screen saver can't show from here."), String::from("danger"));
         }
-        self.key_actions(ui);
+        if most {
+            self.key_actions(ui);
+        }
         // (Its conversation is read again for the screen shown each time its tab shows)
         if self.panel != Some(Panel::AiGuide) && self.ai_guide.open {
             self.ai_guide.hidden();
         }
-        if crate::icons::button(ui, FEEDBACK_ICON, 38.0, "Provide us your feedback").clicked() {
+        if rest && crate::icons::button(ui, FEEDBACK_ICON, 38.0, "Provide us your feedback").clicked() {
             self.feedback = Some((String::new(), None));
+            // (Its dialog is over the page, which a phone's menu covers)
+            self.start_menu = false;
+        }
+        if !most {
+            // (On a phone the Help bubble would cover the page: its button is here)
+            if self.help_of().is_some() && crate::icons::button(ui, "question|theme:info|fill|backing|bordered", 38.0, "Help").clicked() {
+                self.help_open = true;
+                self.start_menu = false;
+            }
+            return;
         }
         let count = self.running() + self.alerts.len() + self.notifications.shown.len() + self.services.failing() + self.agents.waiting() + self.dependencies.vulnerable();
         let tools = if count > 0 { format!("{TOOLS_ICON}|count:{count}") } else { TOOLS_ICON.to_string() };
@@ -3087,20 +3207,22 @@ impl Shell {
         self.route_favorite_trust();
         // The nav not docked open: the logo at the bar's left, as tall as the nav's (over the page above the bar),
         // opening the start menu
-        let logo_shown = !self.nav_open;
+        let logo_shown = !self.nav_open || self.phone;
         if !logo_shown {
             self.start_menu = false;
         }
         // (On the nav's side: the logo in the corner, the project picker beside it, toward the favorites)
-        let right = self.nav_right;
-        let logo_x = if right { full.max.x - 4.0 - LOGO_SIDE } else { full.min.x + 4.0 };
+        // (On a phone within the bar, so it covers nothing of the page, and the picker is in the start menu)
+        let right = self.nav_right && !self.phone;
+        let logo_side = if self.phone { FAVORITES_H - 8.0 } else { LOGO_SIDE };
+        let logo_x = if right { full.max.x - 4.0 - logo_side } else { full.min.x + 4.0 };
         // (Over the page beyond the bar: above it along the bottom, below it along the top)
         let top = title_bar_top(&self.app);
-        let logo_y = if top { full.min.y + 4.0 } else { full.max.y - 4.0 - LOGO_SIDE };
-        let logo_at = Rect::from_min_size(vec2(logo_x, logo_y), vec2(LOGO_SIDE, LOGO_SIDE));
+        let logo_y = if top { full.min.y + 4.0 } else { full.max.y - 4.0 - logo_side };
+        let logo_at = Rect::from_min_size(vec2(logo_x, logo_y), vec2(logo_side, logo_side));
         let projects = shell_view::projects(&self.app);
-        let picker_w = if logo_shown && !projects.is_empty() { BAR_PICKER_W.min((full.width() - LOGO_SIDE - 16.0) / 2.0).max(0.0) } else { 0.0 };
-        let taken = if logo_shown { LOGO_SIDE + 4.0 + picker_w + if picker_w > 0.0 { 8.0 } else { 0.0 } } else { 0.0 };
+        let picker_w = if logo_shown && !self.phone && !projects.is_empty() { BAR_PICKER_W.min((full.width() - LOGO_SIDE - 16.0) / 2.0).max(0.0) } else { 0.0 };
+        let taken = if logo_shown { logo_side + 4.0 + picker_w + if picker_w > 0.0 { 8.0 } else { 0.0 } } else { 0.0 };
         let inner = full.expand(-4.0);
         let bar_rect = if right { Rect::from_min_max(inner.min, vec2(inner.max.x - taken, inner.max.y)) } else { Rect::from_min_max(vec2(inner.min.x + taken, inner.min.y), inner.max) };
         if picker_w > 0.0 {
@@ -3123,7 +3245,7 @@ impl Shell {
         let buttons_rect = Rect::from_min_max(vec2(bar_rect.max.x - buttons_w, bar_rect.min.y), bar_rect.max);
         let mut buttons = ui.child_ui(buttons_rect, Direction::Horizontal { wrap: false });
         let started = buttons.cursor().x;
-        self.bar_buttons_ui(&mut buttons);
+        self.bar_buttons_ui(&mut buttons, if self.phone { BarButtons::Most } else { BarButtons::All });
         let used = buttons.cursor().x - started;
         drop(buttons);
         if (used - self.bar_buttons_w).abs() > 0.5 {
@@ -3141,18 +3263,24 @@ impl Shell {
         let title_rect = Rect::from_min_max(vec2(centre - title_w / 2.0, bar_rect.min.y), vec2(centre + title_w / 2.0, bar_rect.max.y));
         self.bar_title_ui(ui, title_rect, ink);
         let favorites_rect = Rect::from_min_max(bar_rect.min, vec2((title_rect.min.x - gap).max(left), bar_rect.max.y));
-        let mut row = ui.child_ui(favorites_rect, Direction::Horizontal { wrap: false });
-        if self.favorites.bar_ui(&mut row) {
+        if !self.phone {
+            let mut row = ui.child_ui(favorites_rect, Direction::Horizontal { wrap: false });
+            self.favorites_row_ui(&mut row);
+        }
+        if logo_shown {
+            self.start_menu_ui(ui, full, logo_at);
+        }
+    }
+
+    /// The favorite scripts, and the pencil that goes to where they're managed (and back).
+    fn favorites_row_ui(&mut self, ui: &mut Ui) {
+        if self.favorites.bar_ui(ui) {
             if self.native_page == Some(NativePage::Favorites) {
                 let back = self.page.path.clone();
                 self.go(&back);
             } else {
                 self.go(NativePage::Favorites.path());
             }
-        }
-        drop(row);
-        if logo_shown {
-            self.start_menu_ui(ui, full, logo_at);
         }
     }
 
@@ -3171,16 +3299,21 @@ impl Shell {
                 self.measure_nav(ui, &links, &plugin_links);
             }
             let width = if open.is_some() { self.menu_w.min((bar.width() * 2.0 / 3.0).floor()).max(least) } else { least }.ceil();
-            let laid = bottom_layout(width, screens + 1);
+            // (Across a phone's whole width, with its project picker and the bar's other buttons)
+            let width = if self.phone { bar.width() } else { width };
+            let laid = if self.phone { bottom_rows(width, screens + 1) } else { bottom_layout(width, screens + 1) };
             let list_h = if open.is_some() { self.nav_list_h } else { 0.0 };
-            let want = 36.0 + list_h + 4.0 + laid.height + 4.0;
+            let head = if self.phone { self.phone_menu_h + self.nav_picker_h } else { 36.0 };
+            let want = head + list_h + 4.0 + laid.height + 4.0;
             let window = ui.ctx().host_window_rect().or(ui.ctx().window_rect()).unwrap_or(bar);
             // (Up from the bar along the bottom, over its logo; down from under the logo along the top)
             let top = title_bar_top(&self.app);
-            let room = if top { window.max.y - 8.0 - logo_at.max.y } else { bar.max.y - (window.min.y + 8.0) }.max(LOGO_SIDE + 80.0).floor();
+            // (A phone's is beside its bar, never over it)
+            let (above, below) = if self.phone { (bar.min.y, bar.max.y) } else { (bar.max.y, logo_at.max.y) };
+            let room = if top { window.max.y - 8.0 - below } else { above - (window.min.y + 8.0) }.max(LOGO_SIDE + 80.0).floor();
             let height = want.min(room).ceil();
-            let x = if self.nav_right { bar.max.x - width } else { bar.min.x };
-            let at = |height: f32| Rect::from_min_size(vec2(x, if top { logo_at.max.y } else { bar.max.y - height }), vec2(width, height));
+            let x = if self.nav_right && !self.phone { bar.max.x - width } else { bar.min.x };
+            let at = |height: f32| Rect::from_min_size(vec2(x, if top { below } else { above - height }), vec2(width, height));
             // Its popup is all the room there is, the menu drawn at its end by the bar: a popup of its own (GTK's) moved
             // and sized as the folders open and close would show a frame or more out of place, its bottom off the bar
             let (area, rect) = (at(room), at(height));
@@ -3208,8 +3341,8 @@ impl Shell {
             let id = ui.make_id("start-logo");
             let r = ui.interact(logo_at, id, Sense::CLICK);
             match logo {
-                Some(logo) => ui.paint_image(logo, logo_at.expand(-4.0), Color::WHITE),
-                None => crate::icons::paint(ui, "hamburger", logo_at.expand(-20.0), ui.theme().text),
+                Some(logo) => ui.paint_image(logo, logo_at.expand(if self.phone { 0.0 } else { -4.0 }), Color::WHITE),
+                None => crate::icons::paint(ui, "hamburger", logo_at.expand(if self.phone { -8.0 } else { -20.0 }), ui.theme().text),
             }
             if r.hovered {
                 ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
@@ -3252,12 +3385,13 @@ impl Shell {
         let projects = shell_view::projects(&self.app);
         // (Settings, and the project's screens while one is open, above the controls, beside and over the logo)
         let screens: &[(&str, &str, &str)] = if open.is_some() { PROJECT_LINKS } else { &[] };
-        let mut laid = bottom_layout(full.width(), screens.len() + 1);
+        let phone = menu && self.phone;
+        let mut laid = if phone { bottom_rows(full.width(), screens.len() + 1) } else { bottom_layout(full.width(), screens.len() + 1) };
         // (The start menu on the right has its logo in its bottom right corner, over the bar's, the buttons mirrored)
-        if menu && self.nav_right {
+        if menu && self.nav_right && !phone {
             laid = laid.mirrored(full.width());
         }
-        let controls_h = 36.0;
+        let controls_h = if phone { self.phone_menu_h } else { 36.0 };
         let bottom_h = 4.0 + laid.height + 4.0 + if menu { 0.0 } else { controls_h };
         // (Its links and project picker end Web UI's padding short of its edge, so none looks cut off by it)
         // (and start as far in from the other side, so both sides match)
@@ -3268,18 +3402,21 @@ impl Shell {
         let home = self.page.path == "/" && matches!(self.native_page, None | Some(NativePage::Home));
         // (The start menu's is the favorites bar's, given to that bar's context, not the nav's: drawn in the menu too, as
         // a popup opened after the bar's logo covers it where each popup is a surface of its own)
-        let logo = if menu {
+        let logo = if phone {
+            None
+        } else if menu {
             self.bar_logo.flatten()
         } else {
             *self.logo.get_or_insert_with(|| fabric_ui::images::decode(LOGO).ok().and_then(|image| t.ctx().load_image(image.width, image.height, image.rgba)))
         };
         // From the bottom up: the project picker right above the project's screens, and its pages above that, kept
         // to the bottom while they're fewer than there's room for, in the Navigation Manager's order
-        // (The start menu's projects are picked in the favorites bar beside the logo)
-        let picker_h = if projects.is_empty() || menu { 0.0 } else { self.nav_picker_h };
+        // (The start menu's projects are picked in the favorites bar beside the logo, except on a phone)
+        let picks = !menu || phone;
+        let picker_h = if projects.is_empty() || !picks { 0.0 } else { self.nav_picker_h };
         let list = Rect::from_min_max(top.min, vec2(top.max.x, (top.max.y - picker_h).max(top.min.y)));
         let picker = Rect::from_min_max(vec2(top.min.x, list.max.y), top.max);
-        if !projects.is_empty() && !menu {
+        if !projects.is_empty() && picks {
             let mut p = t.child_ui(picker, Direction::Vertical);
             let start = p.cursor().y;
             p.add_space(2.0);
@@ -3397,6 +3534,10 @@ impl Shell {
             self.nav_drag_source(&mut cell, &r, path);
         }
         drop(b);
+        if phone {
+            self.phone_menu_ui(ui, Rect::from_min_size(full.min, vec2(full.width(), controls_h)));
+            return;
+        }
         if menu {
             // The start menu's controls, at its top: dock the nav down the window's side (on the side chosen), or close
             let controls = Rect::from_min_size(full.min, vec2(full.width(), controls_h));
@@ -3443,6 +3584,28 @@ impl Shell {
         }
         if crate::icons::button(&mut row, "xmark", 30.0, "Close navigation").clicked() {
             self.nav_open = false;
+        }
+    }
+
+    /// The top of a phone's start menu, at `at`: the bar's buttons its bar has no room for, with the menu's Close at the
+    /// right, then the favorite scripts.
+    fn phone_menu_ui(&mut self, ui: &mut Ui, at: Rect) {
+        let theme_bg = ui.theme().header_bg;
+        ui.paint_rect(at, theme_bg, 0.0);
+        let close = Rect::from_min_size(vec2(at.max.x - 4.0 - 38.0, at.min.y + 4.0), vec2(38.0, 38.0));
+        if crate::icons::button(&mut ui.child_ui(close, Direction::Horizontal { wrap: false }), "xmark", 38.0, "Close menu").clicked() {
+            self.start_menu = false;
+        }
+        let mut column = ui.child_ui(Rect::from_min_max(at.min + vec2(4.0, 4.0), vec2(close.min.x - 4.0, at.max.y)), Direction::Vertical);
+        column.horizontal_wrapped(|ui| self.bar_buttons_ui(ui, BarButtons::Rest));
+        let start = column.cursor().y;
+        drop(column);
+        let mut column = ui.child_ui(Rect::from_min_max(vec2(at.min.x + 4.0, start), vec2(at.max.x - 4.0, at.max.y)), Direction::Vertical);
+        column.horizontal_wrapped(|ui| self.favorites_row_ui(ui));
+        let used = (column.cursor().y - at.min.y).ceil();
+        if (used - self.phone_menu_h).abs() >= 1.0 {
+            self.phone_menu_h = used;
+            column.request_repaint();
         }
     }
 
@@ -5699,6 +5862,76 @@ mod tests {
         // A docked drawer is read back docked
         assert!(is_docked(&serde_json::json!({ "slot": "right", "docked": "true" })));
         assert!(!is_docked(&serde_json::json!({ "slot": "right" })));
+    }
+
+    /// The whole window at a phone's size, with a project open.
+    async fn phone() -> (Harness<'static>, Rc<RefCell<Shell>>, AppCtx, tempfile::TempDir) {
+        let (app, dir) = app();
+        open_with(&app, dir.path(), "[]").await;
+        shell_view::testing::remember_project(&app, "Repo", &dir.path().to_string_lossy());
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let mut window = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, PHONE));
+        window.set_size(PHONE).steps(2);
+        (window, shell, app, dir)
+    }
+
+    const PHONE: Vec2 = Vec2 { x: 376.0, y: 700.0 };
+
+    /// On a phone Tools shows over the whole page, never beside it, and its ✕ closes it; what it does there is never
+    /// kept as this computer's docking (2026-12-23: a remote browser on a phone drew the computer's docked Tools
+    /// beside a page a few letters wide).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_shows_tools_or_the_page_at_its_whole_width() {
+        let (mut window, shell, app, _dir) = phone().await;
+        shell.borrow_mut().tools_docked = true;
+        window.steps(2);
+        assert_eq!(shell.borrow().panel, None, "docked on the computer, not opened here");
+        window.click(Role::Button, "Tools").steps(40);
+        assert!(shell.borrow().panel.is_some());
+        let close = window.get(Role::Button, "Close Tools").rect;
+        let tab = window.get(Role::ToggleButton, "Terminals").rect;
+        assert!(tab.min.x < 30.0 && close.max.x > PHONE.x - 40.0 && close.max.x <= PHONE.x, "the whole width: {tab:?} {close:?}");
+        assert!(window.query(Role::Button, "Hide Tools").is_none() && window.query(Role::Button, "Dock Tools").is_none());
+        window.click(Role::Button, "Close Tools").steps(40);
+        assert!(shell.borrow().panel.is_none() && shell.borrow().tools_docked, "closed, the computer's docking as it was");
+        assert!(shell_view::app_value(&app, "app-drawer-shared")["docked"].is_null(), "nothing kept");
+    }
+
+    /// Going to a page from Tools shows the page, on a phone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_leaves_tools_for_a_page_gone_to() {
+        let (mut window, shell, _app, _dir) = phone().await;
+        window.click(Role::Button, "Tools").steps(40);
+        shell.borrow_mut().go("/logs");
+        window.steps(40);
+        assert_eq!(shell.borrow().panel, None);
+    }
+
+    /// A phone's bar has the buttons used most in the window, and the start menu the rest, with the project and the
+    /// environment, and Help, which opens over the whole page.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phones_start_menu_has_what_its_bar_has_no_room_for() {
+        let (mut window, shell, _app, _dir) = phone().await;
+        shell.borrow_mut().go("/logs");
+        window.steps(3);
+        for name in ["Search", "Tools"] {
+            let at = window.get(Role::Button, name).rect;
+            assert!(at.min.x >= 0.0 && at.max.x <= PHONE.x, "{name}: {at:?}");
+        }
+        assert!(window.query(Role::ComboBox, "Environment").is_none() && window.query(Role::Button, "Help").is_none(), "{}", window.tree().dump());
+        window.click(Role::Button, "Open the start menu").steps(40);
+        for (role, name) in [(Role::ComboBox, "Environment"), (Role::ComboBox, "Project"), (Role::Button, "Help"), (Role::Button, "Logs"), (Role::Button, "Tests")] {
+            let at = window.query(role, name).unwrap_or_else(|| panic!("{name}: {}", window.tree().dump())).rect;
+            assert!(at.min.x >= 0.0 && at.max.x <= PHONE.x && at.min.y >= 0.0 && at.max.y <= PHONE.y, "{name}: {at:?}");
+        }
+        window.click(Role::Button, "Help").steps(40);
+        assert!(!shell.borrow().start_menu && shell.borrow().help_open);
+        let close = window.get(Role::Button, "Close help").rect;
+        assert!(close.max.x > PHONE.x - 40.0, "over the whole page: {close:?}");
+        assert_eq!(shell.borrow().help_panel, None, "where it is on the computer isn't changed");
+        window.click(Role::Button, "Close help").steps(40);
+        assert!(!shell.borrow().help_open);
     }
 
     #[test]

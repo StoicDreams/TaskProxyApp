@@ -543,6 +543,9 @@ pub async fn read_git_marks(app: &AppCtx) -> Option<BTreeMap<String, char>> {
     Some(marks_of(&lines))
 }
 
+/// Files narrower than this shows its files or the file shown, one at a time: side by side neither has room to read.
+const ONE_PANE_W: f32 = 520.0;
+
 pub struct Files {
     /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
     listener: u64,
@@ -654,6 +657,8 @@ pub struct Files {
     pub open_languages: bool,
     /// Images given to the context that closed tabs showed, to free with the next frame.
     unused_textures: Vec<fabric_ui::TextureId>,
+    /// A file was opened since the last frame: where only one pane fits, the file's shows.
+    show_file: bool,
     /// Word wrap as just switched, until the app's data (`app-editor-wrap`) has it.
     wrap_switched: Option<bool>,
     /// The minimap switched on or off, until it's saved.
@@ -997,6 +1002,7 @@ impl Files {
             ahead_asked: false,
             open_languages: false,
             unused_textures: Vec::new(),
+            show_file: false,
             wrap_switched: None,
             minimap_switched: None,
             coverage: coverage::CoverageLines::default(),
@@ -1313,6 +1319,7 @@ impl Files {
         // reading them on Files' first frame dropped it)
         self.load_project();
         self.open_tab(path, true);
+        self.show_file = true;
         self.reveal(path);
         self.unsynced = Some(Instant::now());
     }
@@ -2468,12 +2475,30 @@ impl Files {
         let initial = (inner.width() * 0.28).max(SIDE_W);
         // (Each pane is drawn in turn, so each borrows the screen in turn)
         let screen = std::cell::RefCell::new(self);
-        inner_ui.split(
+        // (In a phone's width one at a time: the file once one is opened, else the files)
+        let single = inner.width() < ONE_PANE_W;
+        let shown = screen.borrow_mut().pane_to_show();
+        if let Some(pane) = shown {
+            inner_ui.show_split_pane("files-split", pane);
+        }
+        inner_ui.split_collapsing(
             "files-split",
             fabric_ui::widgets::SplitOptions::horizontal("Files and the file", initial).min(200.0, 200.0),
+            ("Files", "File"),
+            single,
             |ui| screen.borrow_mut().side_ui(ui),
             |ui| screen.borrow_mut().main_ui(ui),
         );
+    }
+
+    /// The pane to show now where only one fits: the file's when one was just opened, the files' while none is open.
+    fn pane_to_show(&mut self) -> Option<fabric_ui::widgets::SplitPane> {
+        let opened = std::mem::take(&mut self.show_file);
+        match (self.active, opened) {
+            (None, _) => Some(fabric_ui::widgets::SplitPane::First),
+            (Some(_), true) => Some(fabric_ui::widgets::SplitPane::Second),
+            _ => None,
+        }
     }
 
     fn side_ui(&mut self, ui: &mut Ui) {
@@ -3645,6 +3670,30 @@ mod tests {
         crate::ui::settled(&mut harness).await;
         let f = files.borrow();
         assert_eq!(f.active.map(|at| f.tabs[at].path.as_str()), Some("src/main.rs"), "{:?}", f.tabs.iter().map(|t| &t.path).collect::<Vec<_>>());
+    }
+
+    /// In a phone's width Files shows its files, then the file once one is opened, each with the whole width
+    /// (2026-12-23: side by side, neither had room to read).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phones_width_shows_the_files_then_the_file_opened() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        harness.set_size(vec2(376.0, 700.0));
+        crate::ui::settled(&mut harness).await;
+        assert!(harness.query(Role::Button, "New File").is_some(), "the files first: {}", harness.tree().dump());
+        files.borrow_mut().open("src/main.rs");
+        crate::ui::settled(&mut harness).await;
+        assert!(harness.query(Role::Button, "New File").is_none(), "the file alone: {}", harness.tree().dump());
+        assert!(harness.query(Role::Tab, "main.rs").is_some(), "{}", harness.tree().dump());
+        // Back at the files they stay, until another is opened
+        harness.click(Role::Button, "Files").steps(3);
+        assert!(harness.query(Role::Button, "New File").is_some(), "{}", harness.tree().dump());
+        files.borrow_mut().open("README.md");
+        harness.steps(2);
+        assert!(harness.query(Role::Button, "New File").is_none());
+        // Wide, both
+        harness.set_size(vec2(1100.0, 800.0)).steps(2);
+        assert!(harness.query(Role::Button, "New File").is_some() && harness.query(Role::Tab, "README.md").is_some());
     }
 
     /// Lines are coloured by the tests' coverage of the text as read: covered, partly and uncovered each in its tone;

@@ -3,7 +3,7 @@
 //! own (never the app's, and never the keychain), with `--project <folder>` opened in it.
 //!
 //! Options: `--size 1440x900`, `--project <folder>`, `--page <path>` (a route; native pages draw), `--tools <id>`
-//! (the Tools drawer open on that tab), `--theme <name>`, `--open <file>` (a file of the project opened in Files).
+//! (the Tools drawer open on that tab), `--menu` (the start menu open, where it's shown), `--theme <name>`, `--open <file>` (a file of the project opened in Files).
 
 use crate::shell::Shell;
 use fabric_ui::{Color, Context, ImageFormat, OffscreenRenderer, Rect, UiInput, vec2};
@@ -93,6 +93,7 @@ pub fn run(args: &[String]) -> i32 {
     if let Some(tool) = arg(args, "--tools") {
         shell.open_screen(tool, None, None);
     }
+    shell.start_menu = args.iter().any(|a| a == "--menu");
     let mut image = match OffscreenRenderer::headless([w as u32, h as u32], ImageFormat::Rgba8) {
         Ok(image) => image,
         Err(err) => {

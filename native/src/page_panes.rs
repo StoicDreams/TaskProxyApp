@@ -454,7 +454,12 @@ impl Shell {
         }
         let mut rects: Vec<(Vec<u8>, Rect)> = Vec::new();
         let mut dividers: Vec<(Vec<u8>, Rect, Rect, bool)> = Vec::new();
-        lay_out(&tree, Vec::new(), full, &mut rects, &mut dividers);
+        // (A phone shows the focused pane alone: a page in another is gone to from the start menu, which focuses it)
+        if self.phone && tree.pane(&self.panes.focus).is_some() {
+            rects.push((self.panes.focus.clone(), full));
+        } else {
+            lay_out(&tree, Vec::new(), full, &mut rects, &mut dividers);
+        }
         let mut drag: Option<(Option<Vec<u8>>, String, Vec2, bool)> = None;
         self.panes.drawing = true;
         // (The focused pane first: the keys its page takes are its, before another's could)
@@ -752,6 +757,26 @@ mod tests {
 
     /// Another computer's screen ends once the page area leaves it (it went on asking for frames, with the focus it
     /// last had here), and is shown again when gone back to.
+    /// A phone shows one pane of a page split in two: the focused one, over the whole width, and the split is there
+    /// again in a wide window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_shows_the_focused_pane_alone() {
+        let (app, dir) = app();
+        two_pages(&app, &dir).await;
+        let (shell, mut wide) = window(&app);
+        shell.borrow_mut().open_in_pane(BETA, Zone::Right);
+        wide.steps(4);
+        let shown = |h: &Harness| ["Alpha text.", "Beta text."].map(|text| h.tree().find_label(text).is_some());
+        wait(&mut wide, |h| shown(h) == [true, true]);
+        let size = vec2(376.0, 700.0);
+        let drawn = shell.clone();
+        let mut phone = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        phone.set_size(size).steps(3);
+        assert_eq!(shown(&phone), [false, true], "{}", phone.tree().dump());
+        wide.steps(2);
+        assert_eq!(shown(&wide), [true, true], "the split is kept");
+    }
+
     #[test]
     fn leaving_another_computers_screen_ends_it() {
         let (app, _dir) = app();

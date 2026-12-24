@@ -306,7 +306,7 @@ impl Remote {
         }
         // On or off, under this computer's name
         ui.wrapped_label(&if enabled {
-            format!("Remote Connections is on. {computer} is listed on www.taskproxy.com for your Stoic Dreams account, and browsers you approve here can use its Task Proxy.")
+            format!("Remote Connections is on. {computer} is listed on www.taskproxy.com for your Stoic Dreams account, and browsers signed in to it can use its Task Proxy.")
         } else {
             String::from("Remote Connections is off. Turn it on to use this computer's Task Proxy from a browser on www.taskproxy.com, signed in to the same Stoic Dreams account.")
         });
