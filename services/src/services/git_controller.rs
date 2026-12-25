@@ -5,6 +5,7 @@ const CREDENTIALS_ERROR: &str = "Credentials Missing/Invalid";
 /// A server's 404 for a repo, in words: GitHub answers so for a private repo the token can't see, as if it weren't there.
 /// The window opens the Auth tab for it, by its first words.
 const NO_ACCESS_ERROR: &str = "The Git token can't see this repo, or the repo has moved. Git uses the project's own token, or the global one when it has none: another project's token, or a plugin's, isn't used. In the Git Controller's Auth tab, use another project's token here too, or save one with access to this repo at Project Level.";
+const CONNECTION_LOST_ERROR: &str = "The connection to the Git server was lost before it finished. Your commits are safe on this computer: try again, and check your network if it keeps happening.";
 const LOCAL_CHANGES_ERROR: &str =
     "Local changes would be overwritten. Commit or stash them first, then try again.";
 
@@ -321,9 +322,22 @@ fn remote_error(err: git2::Error) -> String {
         String::from(CREDENTIALS_ERROR)
     } else if err.class() == git2::ErrorClass::Http && message.contains("status code: 404") {
         String::from(NO_ACCESS_ERROR)
+    } else if connection_lost(&err) {
+        format!("{CONNECTION_LOST_ERROR} ({message})")
     } else {
         err.to_string()
     }
+}
+
+/// Whether the server, or the network, ended the connection partway. OpenSSL has no error of its own to name then, so
+/// libgit2 gives its empty one, "error:00000000:lib(0)::reason(0)".
+fn connection_lost(err: &git2::Error) -> bool {
+    use git2::ErrorClass::{Http, Net, Os, Ssl};
+    let message = err.message();
+    matches!(err.class(), Http | Net | Os | Ssl)
+        && ["lib(0)", "early EOF", "unexpected EOF", "syscall failure", "Broken pipe", "reset by peer"]
+            .iter()
+            .any(|sign| message.contains(sign))
 }
 
 fn checkout_error(err: git2::Error) -> String {
@@ -736,6 +750,14 @@ pub(crate) fn push_refspec(
     });
     let mut push_options = PushOptions::new();
     push_options.remote_callbacks(callbacks);
+    // libgit2 asks the server for its branches, then packs what's sent while that connection sits idle, on one core
+    // unless told otherwise. A large commit took 21 seconds, by when GitHub had hung up, and the upload failed
+    // (2026-12-24). Every core packs it, and each request gets a connection of its own, so none waits for the packing.
+    // Windows' own HTTP client keeps its connections itself, and finds out when one was closed.
+    push_options.packbuilder_parallelism(0);
+    if !cfg!(windows) {
+        push_options.custom_headers(&["Connection: close"]).map_err(|e| e.to_string())?;
+    }
     let pushed = remote.push(&[refspec], Some(&mut push_options));
     let explained = |message: String| {
         let lines = said
@@ -3548,6 +3570,79 @@ mod tests {
         push_refspec(&mut remote, &refspec, || None).unwrap();
         let pushed = bare.find_branch(&branch, git2::BranchType::Local).unwrap();
         assert_eq!(pushed.get().target(), local.head().unwrap().target());
+    }
+
+    /// A Git server over HTTP on this computer that hangs up after each answer, as one does on a connection left idle
+    /// while a large commit is packed. It says so only when asked to, and takes any push of `branch`.
+    #[cfg(not(windows))]
+    fn server_that_hangs_up(branch: String) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
+        let line = |text: &str| format!("{:04x}{text}", text.len() + 4);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut head = Vec::new();
+                loop {
+                    let mut text = String::new();
+                    if stream.read_line(&mut text).unwrap_or(0) == 0 || text.trim().is_empty() {
+                        break;
+                    }
+                    head.push(text.trim().to_lowercase());
+                }
+                let Some(first) = head.first() else { continue };
+                let (kind, body) = if first.starts_with("get") {
+                    let none = "0".repeat(40);
+                    let refs = line(&format!("{none} capabilities^{{}}\0report-status delete-refs\n"));
+                    ("advertisement", format!("{}0000{refs}0000", line("# service=git-receive-pack\n")))
+                } else {
+                    // The pack comes in chunks, the last of them empty.
+                    loop {
+                        let mut size = String::new();
+                        stream.read_line(&mut size).unwrap();
+                        let size = usize::from_str_radix(size.trim(), 16).unwrap();
+                        stream.read_exact(&mut vec![0; size + 2]).unwrap();
+                        if size == 0 {
+                            break;
+                        }
+                    }
+                    ("result", format!("{}{}0000", line("unpack ok\n"), line(&format!("ok refs/heads/{branch}\n"))))
+                };
+                let closing = if head.iter().any(|h| h == "connection: close") { "Connection: close\r\n" } else { "" };
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-{kind}\r\n{closing}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.get_mut().write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        url
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_push_reaches_a_server_that_hangs_up_while_the_commit_is_packed() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = new_repo(dir.path());
+        let branch = head_branch(&local);
+        let mut remote = local.remote("origin", &server_that_hangs_up(branch.clone())).unwrap();
+        push_refspec(&mut remote, &format!("refs/heads/{branch}:refs/heads/{branch}"), || None).unwrap();
+    }
+
+    #[test]
+    fn a_lost_connection_says_what_happened_and_what_to_do() {
+        use git2::{Error, ErrorClass, ErrorCode};
+        let error = |class, message: &str| remote_error(Error::new(ErrorCode::GenericError, class, message));
+        for (class, message) in [
+            (ErrorClass::Ssl, "SSL error: error:00000000:lib(0)::reason(0)"),
+            (ErrorClass::Net, "error receiving data from socket: Broken pipe"),
+            (ErrorClass::Http, "unexpected EOF"),
+        ] {
+            let said = error(class, message);
+            assert!(said.starts_with(CONNECTION_LOST_ERROR) && said.contains(message), "{said}");
+        }
+        assert!(!error(ErrorClass::Ssl, "the SSL certificate is invalid").contains(CONNECTION_LOST_ERROR));
     }
 
     #[test]
