@@ -25,6 +25,16 @@ pub fn read_video(bytes: &[u8]) -> Result<Video, String> {
     fabric_media::video::read_video_in(bytes, &codecs())
 }
 
+/// `decode_audio`, from a file on disk: only a video's sound is read.
+pub fn decode_audio_file(file: std::fs::File) -> Result<fabric_media::Audio, String> {
+    fabric_media::decode_audio_file_in(file, &codecs())
+}
+
+/// `read_video`, from a file on disk of any size: its frames are read as it plays.
+pub fn read_video_file(file: std::fs::File) -> Result<Video, String> {
+    fabric_media::video::read_video_file_in(file, &codecs())
+}
+
 /// A video's frames decoded as it plays.
 pub fn playback(video: Arc<Video>) -> Playback {
     Playback::new_in(video, codecs())

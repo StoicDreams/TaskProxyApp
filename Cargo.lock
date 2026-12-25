@@ -854,9 +854,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -2219,15 +2219,15 @@ checksum = "9d46fa1388962962a864278665e10fd1735838d1a5a43239ea5e4944986eb52a"
 
 [[package]]
 name = "fabric_matroska"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2c4ddadac4e00df3b0cfb4b690287c6071cd6c3ed8c03d0d94cc135f1b363fd"
+checksum = "c7abd865d6d8298f13f252ff12681314d766c29e6b01d76f5d1f70105c3b2f2a"
 
 [[package]]
 name = "fabric_media"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d586df1148505be3022a9d6fbb56afce9a59e64ee5268ceb66bf81e72758edb"
+checksum = "1303bec45e84c0427d6c0c86a1f96aaa66afa4cd2a84b6a2d0c881ad47277eb4"
 dependencies = [
  "fabric_audio",
  "fabric_av1",
@@ -2252,9 +2252,9 @@ checksum = "6ed04d39dc13105b31653aa868e5cab9eed6f1a1ae428fd3f1fcf681c12e6ece"
 
 [[package]]
 name = "fabric_mp4"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f9754b1e991d0ab767c18d08c9ee1117a3a994fc9a93a8156e0ed5c0aac1deb"
+checksum = "c9b6656a049d51c97d60e9afc069aaef4054379badb171efa7517f6ccb5b5b49"
 
 [[package]]
 name = "fabric_ogg"
@@ -2311,9 +2311,9 @@ dependencies = [
 
 [[package]]
 name = "fabric_system_codecs"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5138b09ececdb6a9bced88d26bed9eb2cf55932bb2310da01878498f68b9a545"
+checksum = "b347658ed602fafda4c11d40c998a9551a41c2c8a039901dba53344f72248e1a"
 
 [[package]]
 name = "fabric_text"
@@ -2421,9 +2421,9 @@ dependencies = [
 
 [[package]]
 name = "fastembed"
-version = "8.1.1"
+version = "8.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d395623528e378504e471413388fbecbdc2efa118c271038ab44635c32cc5b3"
+checksum = "9079e365240f4191222f37f38e3f0fb5342fd39d7f770b32dbfefcf591575777"
 dependencies = [
  "hf-hub",
  "ndarray",
@@ -3937,9 +3937,9 @@ dependencies = [
 
 [[package]]
 name = "keyring-core"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "281c851dbae0de36d405299dd463126df4826dc32665c1314e931696b8cdee77"
+checksum = "b62474079ee378452204a211fd13a2ba8fe769f6e57505bdf6265cc60aa951a2"
 dependencies = [
  "log",
 ]
@@ -5385,9 +5385,9 @@ dependencies = [
 
 [[package]]
 name = "pastey"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+checksum = "7a28d003a040eac4d70a6c40185593e79451f27a6e870dcdfb90b53fa7b2083b"
 
 [[package]]
 name = "pem"
@@ -5887,9 +5887,9 @@ dependencies = [
 
 [[package]]
 name = "pxfm"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
+checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
 
 [[package]]
 name = "quick-error"
@@ -7323,7 +7323,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "taskproxy"
-version = "0.4.41"
+version = "0.4.42"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7416,7 +7416,7 @@ dependencies = [
 
 [[package]]
 name = "taskproxy-native"
-version = "0.4.41"
+version = "0.4.42"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",

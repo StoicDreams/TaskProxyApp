@@ -6,7 +6,7 @@
 //! read and decoded off the window's thread, kept as textures by path, and freed when the page changes.
 
 use crate::files::preview::{Preview, read_image};
-use crate::files::video::{Clip, Frames, MOST_VIDEO_BYTES, clock_position, may_play_natively};
+use crate::files::video::{Clip, Frames, clock_position, may_play_natively};
 use fabric_media::fabric_audio::{Format, Player, State};
 use fabric_ui::{Color, Rect, TextureId, Ui, vec2};
 use std::collections::HashMap;
@@ -780,15 +780,15 @@ impl PageMedia {
     fn read_video(&self, path: &str) {
         let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
         taskproxy::app::spawn(async move {
-            let bytes = if is_web_address(&path) {
-                web_media::fetch(&app, &path, web_media::MOST_VIDEO_BYTES).await
+            let result = if is_web_address(&path) {
+                match web_media::fetch(&app, &path, web_media::MOST_VIDEO_BYTES).await {
+                    Ok(bytes) => taskproxy::app::spawn_blocking(move || crate::files::video::read_clip(&bytes)).await.unwrap_or_else(|err| Err(err.to_string())),
+                    Err(err) => Err(err),
+                }
             } else {
+                // (A project's own, of any size, is read from its file as it plays)
                 let (app, path) = (app.clone(), path.clone());
-                taskproxy::app::spawn_blocking(move || taskproxy::shell_view::project_file_bytes(&app, &path, MOST_VIDEO_BYTES)).await.map_err(|err| err.to_string()).and_then(|r| r)
-            };
-            let result = match bytes {
-                Ok(bytes) => taskproxy::app::spawn_blocking(move || crate::files::video::read_clip(&bytes)).await.unwrap_or_else(|err| Err(err.to_string())),
-                Err(err) => Err(err),
+                taskproxy::app::spawn_blocking(move || crate::files::video::read_clip_file(&app, &path)).await.unwrap_or_else(|err| Err(err.to_string()))
             };
             PageMedia::push(&inbox, &wake, Loaded::Video(path, result));
         });

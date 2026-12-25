@@ -361,6 +361,12 @@ pub(crate) fn read_bytes(root: &Path, path: &str, most: u64) -> Result<Vec<u8>, 
     fs::read(&file).map_err(|err| format!("{}: {}", CONTEXT, err))
 }
 
+/// A file of the project, open to read, whatever its size: for a video, whose frames are read as it plays.
+pub(crate) fn open_to_read(root: &Path, path: &str) -> Result<fs::File, String> {
+    let file = existing_file(root, path)?;
+    fs::File::open(&file).map_err(|err| format!("{}: {}", CONTEXT, err))
+}
+
 /// Writes exactly `contents`. Refuses when the file's bytes no longer hash to `base_hash`, which means it changed
 /// on disk since the window read it, unless `force` is set. Returns the new hash.
 pub(crate) fn save_file(

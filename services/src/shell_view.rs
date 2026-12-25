@@ -476,6 +476,22 @@ pub fn project_file_bytes(app: &AppCtx, path: &str, most: u64) -> Result<Vec<u8>
     crate::services::explorer::read_bytes(&root, path, most)
 }
 
+/// The open project's file at `path`, open to read whatever its size, checked as `project_file_bytes` is.
+pub fn project_file_open(app: &AppCtx, path: &str) -> Result<std::fs::File, String> {
+    let root = {
+        let project = app
+            .try_state::<CurrentProject>()
+            .ok_or_else(|| String::from("No project is open."))?
+            .lock()
+            .map_err(|err| format!("State failure: {err}"))?;
+        if project.path.is_empty() {
+            return Err(String::from("No project is open."));
+        }
+        PathBuf::from(&project.path)
+    };
+    crate::services::explorer::open_to_read(&root, path)
+}
+
 /// What another crate's tests set up in the app's state, without saving it (saving reads the OS keychain, which
 /// tests never touch).
 #[cfg(feature = "test-support")]

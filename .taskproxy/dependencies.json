@@ -1,5 +1,5 @@
 {
-  "checked": 1798128396050,
+  "checked": 1798237842816,
   "dependencies": [
     {
       "current": "1.0.157",
@@ -50,15 +50,15 @@
       "current": "0.1.8",
       "dev": true,
       "file": "e2e/Cargo.toml",
-      "inRange": "0.1.8",
+      "inRange": "0.1.9",
       "manager": "cargo",
       "name": "fabric_media",
-      "newest": "0.1.8",
+      "newest": "0.1.9",
       "notices": [],
       "range": "0.1",
-      "step": "",
-      "update": null,
-      "updateInRange": null,
+      "step": "patch",
+      "update": "cargo update -p fabric_media --precise 0.1.9",
+      "updateInRange": "cargo update -p fabric_media --precise 0.1.9",
       "vulnerable": []
     },
     {
@@ -158,15 +158,15 @@
       "current": "0.1.8",
       "dev": false,
       "file": "native/Cargo.toml",
-      "inRange": "0.1.8",
+      "inRange": "0.1.9",
       "manager": "cargo",
       "name": "fabric_media",
-      "newest": "0.1.8",
+      "newest": "0.1.9",
       "notices": [],
       "range": "0.1",
-      "step": "",
-      "update": null,
-      "updateInRange": null,
+      "step": "patch",
+      "update": "cargo update -p fabric_media --precise 0.1.9",
+      "updateInRange": "cargo update -p fabric_media --precise 0.1.9",
       "vulnerable": []
     },
     {
@@ -698,18 +698,18 @@
       "vulnerable": []
     },
     {
-      "current": "8.1.0",
+      "current": "8.1.1",
       "dev": false,
       "file": "services/Cargo.toml",
-      "inRange": "8.1.1",
+      "inRange": "8.1.2",
       "manager": "cargo",
       "name": "fastembed",
-      "newest": "8.1.1",
+      "newest": "8.1.2",
       "notices": [],
       "range": "8.0.0",
       "step": "patch",
-      "update": "cargo update -p fastembed --precise 8.1.1",
-      "updateInRange": "cargo update -p fastembed --precise 8.1.1",
+      "update": "cargo update -p fastembed --precise 8.1.2",
+      "updateInRange": "cargo update -p fastembed --precise 8.1.2",
       "vulnerable": []
     },
     {

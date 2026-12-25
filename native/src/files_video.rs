@@ -15,9 +15,6 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// The largest video file read to play here.
-pub const MOST_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
-
 /// Whether Files tries to play a video itself, by its name (whether it can is known once it's read).
 pub fn may_play_natively(path: &str) -> bool {
     let lower = path.to_lowercase();
@@ -165,20 +162,33 @@ pub fn clock_position(at: f64, playing_for: Option<f64>, duration: f64) -> f64 {
     (at + playing_for.unwrap_or(0.0)).min(duration.max(0.0))
 }
 
-/// A video file's frames and sound, read off the window's thread. A file Fabric Media can't read (a codec it doesn't
+/// A video's frames and sound, from the bytes of one from the web, read off the window's thread. A file Fabric Media can't read (a codec it doesn't
 /// decode, one the computer has no decoder for, a damaged file, or one it fails on) says why, and plays in the web
 /// view instead.
 pub fn read_clip(bytes: &[u8]) -> Result<Clip, String> {
+    super::preview::unpanicked(|| clip(crate::media_codecs::read_video(bytes)?, crate::media_codecs::decode_audio(bytes)))
+}
+
+/// `read_clip`, from the project's video file at `path`, of any size: its sound is read, and its frames as it plays (a
+/// 4 GB recording was refused as too large, 2026-12-25).
+pub fn read_clip_file(app: &taskproxy::app::AppCtx, path: &str) -> Result<Clip, String> {
+    let file = taskproxy::shell_view::project_file_open(app, path)?;
+    let sound = file.try_clone().map_err(|err| err.to_string())?;
     super::preview::unpanicked(|| {
-        let video = crate::media_codecs::read_video(bytes)?;
-        // (Sound it can't decode plays in the web view with the picture, rather than not at all)
-        let audio = match crate::media_codecs::decode_audio(bytes) {
-            Ok(audio) => Some(audio),
-            Err(err) if err == fabric_media::NO_SOUND => None,
-            Err(err) => return Err(err),
-        };
-        Ok(Clip { video: Arc::new(video), audio })
+        // (One after the other: a file and its clone share where they read)
+        let audio = crate::media_codecs::decode_audio_file(sound);
+        clip(crate::media_codecs::read_video_file(file)?, audio)
     })
+}
+
+fn clip(video: Video, audio: Result<fabric_media::Audio, String>) -> Result<Clip, String> {
+    // (Sound it can't decode plays in the web view with the picture, rather than not at all)
+    let audio = match audio {
+        Ok(audio) => Some(audio),
+        Err(err) if err == fabric_media::NO_SOUND => None,
+        Err(err) => return Err(err),
+    };
+    Ok(Clip { video: Arc::new(video), audio })
 }
 
 impl Media {
@@ -187,7 +197,7 @@ impl Media {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
         taskproxy::app::spawn_blocking(move || {
-            let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_VIDEO_BYTES).and_then(|bytes| read_clip(&bytes));
+            let result = read_clip_file(&app, &path);
             if let Ok(mut inbox) = inbox.lock() {
                 inbox.push(Read::Video { path, result });
             }
@@ -374,7 +384,7 @@ mod tests {
     #[test]
     fn a_decoder_that_panics_stops_only_its_video_and_says_why() {
         let frame = |time: f64, data: &[u8]| fabric_media::video::VideoFrame { time, key: true, data: data.to_vec() };
-        let video = Arc::new(Video { codec: fabric_media::video::Codec::Vp8, config: Vec::new(), width: 16, height: 16, frames: vec![frame(0.0, b"not vp8"), frame(0.5, PANICS_IN_A_TEST)], order: Vec::new(), duration: 1.0 });
+        let video = Arc::new(Video { codec: fabric_media::video::Codec::Vp8, config: Vec::new(), width: 16, height: 16, frames: vec![frame(0.0, b"not vp8"), frame(0.5, PANICS_IN_A_TEST)], order: Vec::new(), duration: 1.0, stored: None });
         let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let w = woken.clone();
         let mut frames = Frames::start(video.clone(), Arc::new(move || {
@@ -398,7 +408,7 @@ mod tests {
     #[test]
     fn the_frame_for_a_moment_is_the_last_whose_time_has_come() {
         let frame = |time: f64| fabric_media::video::VideoFrame { time, key: true, data: Vec::new() };
-        let video = Video { codec: fabric_media::video::Codec::Vp8, config: Vec::new(), width: 1, height: 1, frames: vec![frame(0.0), frame(0.5), frame(1.0)], order: Vec::new(), duration: 1.5 };
+        let video = Video { codec: fabric_media::video::Codec::Vp8, config: Vec::new(), width: 1, height: 1, frames: vec![frame(0.0), frame(0.5), frame(1.0)], order: Vec::new(), duration: 1.5, stored: None };
         assert_eq!([-1.0, 0.0, 0.49, 0.5, 9.0, f64::NAN].map(|t| frame_index(&video, t)), [Some(0), Some(0), Some(0), Some(1), Some(2), Some(0)]);
         // Frames stored out of the order they're shown (B-frames): the one shown, by its time
         let stored = Video { frames: vec![frame(0.0), frame(1.0), frame(0.5)], order: vec![0, 2, 1], ..video.clone() };
@@ -424,6 +434,32 @@ mod tests {
         let (width, height) = crate::media_codecs::stand_in::PICTURE;
         assert_eq!((shown.index, shown.width, shown.height, shown.rgba.len()), (0, width, height, (width * height * 4) as usize));
         assert_eq!(FRAMES_DECODED_HERE.with(|n| n.get()), 0, "nothing decoded on the asking thread");
+    }
+
+    /// A project's video past 1 GB (what was read into memory at most, so a 4 GB recording was refused as too large) is
+    /// opened to play, with its sound, none of its frames held.
+    #[tokio::test]
+    async fn a_video_of_any_size_plays_from_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        // (An empty box to the file's end makes it as large as wanted, without writing it)
+        let file = root.join("long.mp4");
+        std::fs::write(&file, [include_bytes!("../tests/fixtures/clip-h264.mp4").as_slice(), &[0, 0, 0, 0], b"free"].concat()).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_len((1 << 30) + 4096).unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let clip = read_clip_file(&app, "long.mp4").unwrap_or_else(|why| panic!("{why}"));
+        let whole = read_clip(include_bytes!("../tests/fixtures/clip-h264.mp4")).unwrap();
+        assert!(clip.video.frames.iter().all(|f| f.data.is_empty()), "frames held in memory");
+        assert_eq!((clip.video.duration, clip.audio), (whole.video.duration, whole.audio));
+        assert!((0..whole.video.frames.len()).all(|i| clip.video.frame_data(i) == whole.video.frame_data(i)));
+        let mut frames = Frames::start(clip.video.clone(), Arc::new(|| {}));
+        frames.ask_at(&clip.video, 0.0);
+        let (shown, failed) = waits_for(&frames, |(shown, failed)| shown.is_some() || failed.is_some());
+        assert_eq!((shown.map(|s| s.index), failed), (Some(0), None));
+        assert!(read_clip_file(&app, "../outside.mp4").is_err());
     }
 
     /// While a video plays, each frame asks the window for the next one (a task a frame waking the window piled up:
