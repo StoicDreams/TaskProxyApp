@@ -1,5 +1,5 @@
 {
-  "checked": 1798039000916,
+  "checked": 1798128396050,
   "dependencies": [
     {
       "current": "1.0.157",
@@ -701,15 +701,15 @@
       "current": "8.1.0",
       "dev": false,
       "file": "services/Cargo.toml",
-      "inRange": "8.1.0",
+      "inRange": "8.1.1",
       "manager": "cargo",
       "name": "fastembed",
-      "newest": "8.1.0",
+      "newest": "8.1.1",
       "notices": [],
       "range": "8.0.0",
-      "step": "",
-      "update": null,
-      "updateInRange": null,
+      "step": "patch",
+      "update": "cargo update -p fastembed --precise 8.1.1",
+      "updateInRange": "cargo update -p fastembed --precise 8.1.1",
       "vulnerable": []
     },
     {

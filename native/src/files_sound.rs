@@ -7,7 +7,7 @@
 
 use super::media::{Media, Read};
 use fabric_media::fabric_audio::{Format, State};
-use fabric_ui::Ui;
+use fabric_ui::{Response, Ui};
 use std::sync::Arc;
 
 /// The largest sound file read to play.
@@ -39,6 +39,12 @@ pub fn play_from_position(player: &fabric_media::fabric_audio::Player, samples: 
     if from > 0 && from < frames {
         player.seek(from);
     }
+}
+
+/// Where a sound or video is, to drag along. It shows no number: the time beside it says where that is.
+pub fn position_bar(ui: &mut Ui, at: &mut f32, length: f64) -> Response {
+    let width = ui.available_width().min(420.0);
+    ui.range_slider(at, 0.0..=length.max(0.001) as f32, 0.1, width, "Position")
 }
 
 /// `seconds` as minutes and seconds, as a player shows them.
@@ -133,7 +139,7 @@ impl Media {
         });
         let played = self.player.as_ref().map_or(0.0, |p| p.seconds());
         let mut at = played as f32;
-        let r = ui.slider(&mut at, 0.0..=length.max(0.001) as f32, "Position");
+        let r = position_bar(ui, &mut at, length);
         if r.changed()
             && let Some(player) = &self.player
         {

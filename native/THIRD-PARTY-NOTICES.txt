@@ -3728,10 +3728,10 @@ unicode-ident
   Texts: [17] LICENSE-APACHE, [6] LICENSE-MIT, [129] LICENSE-UNICODE
 
 unicode-normalization
-  Licence: MIT OR Apache-2.0
+  Licence: (MIT OR Apache-2.0) AND Unicode-3.0
   By: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
   Source: https://github.com/unicode-rs/unicode-normalization
-  Texts: [444] COPYRIGHT, [2] LICENSE-APACHE, [87] LICENSE-MIT
+  Texts: [444] COPYRIGHT, [2] LICENSE-APACHE, [87] LICENSE-MIT, [129] LICENSE-UNICODE
 
 unicode-properties
   Licence: (MIT OR Apache-2.0) AND Unicode-3.0

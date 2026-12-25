@@ -323,7 +323,7 @@ impl Media {
             }
         });
         let mut at = position as f32;
-        if ui.slider(&mut at, 0.0..=duration.max(0.001) as f32, "Position").changed() {
+        if super::sound::position_bar(ui, &mut at, duration).changed() {
             seek_to = Some(f64::from(at));
         }
         if let Some(to) = seek_to {

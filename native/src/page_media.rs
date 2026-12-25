@@ -930,7 +930,7 @@ impl PageMedia {
             ui.label(&format!("{} / {}", crate::files::sound::clock(position), crate::files::sound::clock(duration)));
         });
         let mut at = position as f32;
-        if ui.push_id(("video-position", path), |ui| ui.slider(&mut at, 0.0..=duration.max(0.001) as f32, "Position")).changed() {
+        if ui.push_id(("video-position", path), |ui| crate::files::sound::position_bar(ui, &mut at, duration)).changed() {
             seek_to = Some(f64::from(at));
         }
         if let Some(to) = seek_to {
@@ -1166,6 +1166,7 @@ mod tests {
         assert!(media.borrow().shown(".taskproxy/media/clip.mp4"));
         assert_eq!(crate::files::video::FRAMES_DECODED_HERE.with(|n| n.get()), 0, "a frame was decoded on the window's thread");
         assert!(h.query(Role::Button, "Play").is_some());
+        assert!(h.query(Role::Slider, "Position").is_some());
     }
 
     /// A picture from the web loads only once the project allows it (a trusted project does until switched off),
