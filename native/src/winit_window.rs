@@ -54,8 +54,126 @@ struct Gpu {
     queue: wgpu::Queue,
 }
 
+/// What a window draws on: its view's size in pixels, and its scale. Read once for each frame, so what's laid out,
+/// drawn and pressed all go by the same size. (2026-12-25, macOS: the page was laid out to the window's content area
+/// and drawn as large as the last resize event said, while the view shown, which the pointer's places are in, was a
+/// third size in full screen, with a tab bar, or after a change of monitor: room was left under the page, and presses
+/// landed beside what was seen.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Canvas {
+    pixels: [u32; 2],
+    scale: f64,
+}
+
+impl Canvas {
+    fn of(window: &Window) -> Canvas {
+        let scale = window.scale_factor();
+        #[cfg(target_os = "macos")]
+        if let Some(points) = mac_view::size(window) {
+            return Canvas::of_points(points, scale);
+        }
+        let size = window.inner_size();
+        Canvas { pixels: [size.width.max(1), size.height.max(1)], scale }
+    }
+
+    /// A view `points` wide and tall, on a screen of `scale` pixels to a point.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn of_points(points: (f64, f64), scale: f64) -> Canvas {
+        let pixels = |v: f64| (v * scale).round().max(1.0) as u32;
+        Canvas { pixels: [pixels(points.0), pixels(points.1)], scale }
+    }
+
+    /// Its size in points, which the UI is laid out in.
+    fn points(&self) -> Vec2 {
+        let scale = self.scale as f32;
+        vec2(self.pixels[0] as f32 / scale, self.pixels[1] as f32 / scale)
+    }
+}
+
+/// The size of the view winit draws and takes the pointer in, which its `inner_size` (the window's content area)
+/// isn't always.
+#[cfg(target_os = "macos")]
+mod mac_view {
+    use objc2::encode::{Encode, Encoding};
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Pair(f64, f64);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point(Pair);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Size(Pair);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Bounds {
+        origin: Point,
+        size: Size,
+    }
+
+    // SAFETY: laid out as `CGPoint`.
+    unsafe impl Encode for Point {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    // SAFETY: laid out as `CGSize`.
+    unsafe impl Encode for Size {
+        const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    // SAFETY: laid out as `CGRect`.
+    unsafe impl Encode for Bounds {
+        const ENCODING: Encoding = Encoding::Struct("CGRect", &[Point::ENCODING, Size::ENCODING]);
+    }
+
+    /// The view's width and height in points.
+    pub fn size(window: &winit::window::Window) -> Option<(f64, f64)> {
+        // (winit gives the handle only on the main thread, where a view may be asked)
+        let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else { return None };
+        let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+        // SAFETY: the window's NSView, alive as long as the window borrowed here; `bounds` takes nothing and gives a
+        // CGRect.
+        let bounds: Bounds = unsafe { msg_send![&*view, bounds] };
+        let Size(Pair(width, height)) = bounds.size;
+        (width >= 1.0 && height >= 1.0).then_some((width, height))
+    }
+}
+
+/// Why a frame wasn't shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Missed {
+    /// The window can't be seen: it's drawn once it can (`WindowEvent::Occluded`, which only macOS sends).
+    Hidden,
+    /// There was no picture to draw into.
+    NoPicture,
+}
+
+/// How long until a frame that was `missed` is drawn again (None: once the window says it's seen again, where the
+/// system says so): what's on the screen is otherwise the last frame, maybe of another size.
+fn again_in(missed: Missed, says_when_seen: bool) -> Option<std::time::Duration> {
+    match missed {
+        Missed::Hidden if says_when_seen => None,
+        Missed::Hidden => Some(std::time::Duration::from_secs(1)),
+        Missed::NoPicture => Some(std::time::Duration::from_millis(100)),
+    }
+}
+
+/// When a window's next frame is due after `out`: when it asked, or sooner if it wasn't `shown`.
+fn next_frame<T>(out: &FrameOutput, shown: &Result<T, Missed>, now: Instant) -> Option<Instant> {
+    let again = shown.as_ref().err().and_then(|missed| again_in(*missed, cfg!(target_os = "macos")));
+    [out.repaint_delay(), again].into_iter().flatten().min().map(|wait| now + wait)
+}
+
 struct Surface {
     window: Arc<Window>,
+    canvas: Canvas,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: fabric_ui::UiRenderer,
@@ -75,13 +193,13 @@ impl Surface {
             // window's do; fabric_ui's offscreen `texture_format`)
             .find(|format| !format.has_srgb_suffix())
             .unwrap_or(caps.formats[0]);
-        let size = window.inner_size();
+        let canvas = Canvas::of(&window);
         let config = wgpu::SurfaceConfiguration {
             color_space: wgpu::SurfaceColorSpace::Auto,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width: canvas.pixels[0],
+            height: canvas.pixels[1],
             present_mode: crate::graphics::present_mode(crate::graphics::waits()),
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
@@ -89,33 +207,41 @@ impl Surface {
         };
         surface.configure(&gpu.device, &config);
         let mut ctx = Context::new();
-        ctx.set_pixels_per_point(window.scale_factor() as f32);
+        ctx.set_pixels_per_point(canvas.scale as f32);
         Surface {
             renderer: fabric_ui::UiRenderer::new(&gpu.device, format),
-            input: WinitInput::new(window.scale_factor() as f32),
+            input: WinitInput::new(canvas.scale as f32),
             window,
+            canvas,
             surface,
             config,
             ctx,
         }
     }
 
-    /// The window's inner size in points.
+    /// The size it's drawn at, in points.
     fn size(&self) -> Vec2 {
-        let ppp = self.window.scale_factor() as f32;
-        let size = self.window.inner_size();
-        vec2(size.width as f32 / ppp, size.height as f32 / ppp)
+        self.canvas.points()
     }
 
-    fn resize(&mut self, gpu: &Gpu, width: u32, height: u32) {
-        self.config.width = width.max(1);
-        self.config.height = height.max(1);
-        self.surface.configure(&gpu.device, &self.config);
+    /// Takes the window's size and scale as they are now, for the frame about to be laid out: whatever the last
+    /// resize event said, or however the window changed without one.
+    fn fit(&mut self, gpu: &Gpu) {
+        self.canvas = Canvas::of(&self.window);
+        let ppp = self.canvas.scale as f32;
+        self.ctx.set_pixels_per_point(ppp);
+        self.input.pixels_per_point = ppp;
+        let [width, height] = self.canvas.pixels;
+        if (self.config.width, self.config.height) != (width, height) {
+            self.config.width = width;
+            self.config.height = height;
+            self.surface.configure(&gpu.device, &self.config);
+        }
     }
 
-    /// Draws `out` and shows it, saying how long it waited for a picture to draw into, drew, and showed it (None: no
-    /// picture to draw into, so nothing shown).
-    fn present(&mut self, gpu: &Gpu, out: &FrameOutput, under: fabric_ui::Color) -> Option<[std::time::Duration; 3]> {
+    /// Draws `out` and shows it, saying how long it waited for a picture to draw into, drew, and showed it, or why
+    /// it wasn't shown.
+    fn present(&mut self, gpu: &Gpu, out: &FrameOutput, under: fabric_ui::Color) -> Result<[std::time::Duration; 3], Missed> {
         // (Waiting for the screen's refresh or not, as Graphics has it now)
         let mode = crate::graphics::present_mode(crate::graphics::waits());
         if self.config.present_mode != mode {
@@ -123,12 +249,19 @@ impl Surface {
             self.surface.configure(&gpu.device, &self.config);
         }
         let began = Instant::now();
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            _ => {
-                self.surface.configure(&gpu.device, &self.config);
-                return None;
+        let mut tried = false;
+        let frame = loop {
+            match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => break frame,
+                wgpu::CurrentSurfaceTexture::Occluded => return Err(Missed::Hidden),
+                wgpu::CurrentSurfaceTexture::Outdated if !tried => {
+                    tried = true;
+                    self.surface.configure(&gpu.device, &self.config);
+                }
+                _ => {
+                    self.surface.configure(&gpu.device, &self.config);
+                    return Err(Missed::NoPicture);
+                }
             }
         };
         let acquired = Instant::now();
@@ -164,7 +297,7 @@ impl Surface {
         gpu.queue.submit([encoder.finish()]);
         let drawn = Instant::now();
         gpu.queue.present(frame);
-        Some([acquired - began, drawn - acquired, drawn.elapsed()])
+        Ok([acquired - began, drawn - acquired, drawn.elapsed()])
     }
 }
 
@@ -282,9 +415,7 @@ impl App {
         let (Some(gpu), Some(main)) = (&self.gpu, &mut self.main) else {
             return;
         };
-        let ppp = main.window.scale_factor() as f32;
-        main.ctx.set_pixels_per_point(ppp);
-        main.input.pixels_per_point = ppp;
+        main.fit(gpu);
         let size = main.size();
         let began = Instant::now();
         let input = main.input.take(self.start.elapsed().as_secs_f64());
@@ -300,7 +431,7 @@ impl App {
         // (Measured only while Graphics measures frames)
         let input_since = self.input_since.take();
         if crate::graphics::measuring()
-            && let Some([acquire, draw, show]) = shown
+            && let Ok([acquire, draw, show]) = shown
         {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
             crate::graphics::record("Window", crate::graphics::Sample {
@@ -340,7 +471,7 @@ impl App {
         if out.needs_repaint {
             main.window.request_redraw();
         }
-        self.main_next = out.repaint_delay().map(|wait| Instant::now() + wait);
+        self.main_next = next_frame(&out, &shown, Instant::now());
         self.sync_sites();
         // (The page shown, so its help, may have changed)
         if let Some(help) = &self.help {
@@ -411,21 +542,19 @@ impl App {
 
     fn draw_help(&mut self) {
         let (Some(gpu), Some(help)) = (&self.gpu, &mut self.help) else { return };
-        let ppp = help.window.scale_factor() as f32;
-        help.ctx.set_pixels_per_point(ppp);
-        help.input.pixels_per_point = ppp;
+        help.fit(gpu);
         let size = help.size();
         let input = help.input.take(self.start.elapsed().as_secs_f64());
         let shell = &mut self.shell;
         let out = help.ctx.run(input, Rect::from_min_size(vec2(0.0, 0.0), size), |ui| shell.help_window_ui(ui));
         let under = help.ctx.theme.popup_bg;
-        help.present(gpu, &out, under);
+        let shown = help.present(gpu, &out, under);
         let focused = help.ctx.focused();
         help.input.apply_output(&help.window, &out, focused);
         if out.needs_repaint {
             help.window.request_redraw();
         }
-        self.help_next = out.repaint_delay().map(|wait| Instant::now() + wait);
+        self.help_next = next_frame(&out, &shown, Instant::now());
         // (Attach or Close shows in the app's window)
         if !self.shell.help_detached
             && let Some(main) = &self.main
@@ -440,9 +569,9 @@ impl App {
         let Some(help) = &mut self.help else { return };
         match &event {
             WindowEvent::RedrawRequested => return self.draw_help(),
-            WindowEvent::Resized(size) => {
+            WindowEvent::Resized(_) | WindowEvent::Occluded(false) => {
                 if let Some(gpu) = &self.gpu {
-                    help.resize(gpu, size.width, size.height);
+                    help.fit(gpu);
                 }
                 self.shell.help_window_size = help.size();
                 help.window.request_redraw();
@@ -520,26 +649,23 @@ impl App {
         let (kind, t) = (saver.kind, saver.started.elapsed().as_secs_f64());
         let Some(s) = saver.surfaces.get_mut(at) else { return };
         let main = &mut s.surface;
-        let ppp = main.window.scale_factor() as f32;
-        main.ctx.set_pixels_per_point(ppp);
-        main.input.pixels_per_point = ppp;
+        main.fit(gpu);
         let size = main.size();
         let input = main.input.take(self.start.elapsed().as_secs_f64());
         let out = main.ctx.run(input, Rect::from_min_size(vec2(0.0, 0.0), size), |ui| {
             let rect = ui.max_rect();
             crate::saver_art::paint(ui, kind, rect, t, crate::saver_art::Pace::Full, false);
         });
-        main.present(gpu, &out, fabric_ui::Color::BLACK);
-        s.next = out.repaint_delay().map(|wait| Instant::now() + wait);
+        let shown = main.present(gpu, &out, fabric_ui::Color::BLACK);
+        s.next = next_frame(&out, &shown, Instant::now());
     }
 
     /// An event in a saver's window: drawn, sized, or someone back.
     fn saver_event(&mut self, at: usize, event: WindowEvent) {
         match &event {
             WindowEvent::RedrawRequested => return self.draw_saver(at),
-            WindowEvent::Resized(size) => {
-                if let (Some(gpu), Some(s)) = (&self.gpu, self.saver.as_mut().and_then(|s| s.surfaces.get_mut(at))) {
-                    s.surface.resize(gpu, size.width, size.height);
+            WindowEvent::Resized(_) | WindowEvent::Occluded(false) => {
+                if let Some(s) = self.saver.as_mut().and_then(|s| s.surfaces.get_mut(at)) {
                     s.surface.window.request_redraw();
                 }
                 return;
@@ -825,10 +951,9 @@ impl ApplicationHandler<UiMessage> for App {
                 }
             }
             WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::Resized(size) => {
-                if let Some(gpu) = &self.gpu {
-                    main.resize(gpu, size.width, size.height);
-                }
+            // (Each frame takes the window's size as it is then, `Surface::fit`. Seen again, it's drawn: a frame made
+            // while it was hidden wasn't shown)
+            WindowEvent::Resized(_) | WindowEvent::Occluded(false) => {
                 main.window.request_redraw();
             }
             _ => {
@@ -1049,6 +1174,39 @@ mod tests {
         release.send(()).unwrap();
         closed.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert_eq!(*order.lock().unwrap(), ["draft", "close"]);
+    }
+
+    /// A Mac's view 1200 by 772 points on a 2x screen: the page is laid out over exactly the pixels drawn, and a
+    /// press at the view's bottom edge is at the page's bottom edge, at any scale and after a change of it.
+    #[test]
+    fn a_page_is_laid_out_drawn_and_pressed_at_the_views_size() {
+        let mut input = WinitInput::new(1.0);
+        for (points, scale, pixels) in [((1200.0, 772.0), 2.0, [2400, 1544]), ((1200.0, 772.0), 1.0, [1200, 772]), ((1001.5, 700.25), 1.5, [1502, 1050])] {
+            let canvas = Canvas::of_points(points, scale);
+            assert_eq!(canvas.pixels, pixels);
+            let size = canvas.points();
+            assert!((size.x * scale as f32 - pixels[0] as f32).abs() < 0.01 && (size.y * scale as f32 - pixels[1] as f32).abs() < 0.01, "{size:?}");
+            input.pixels_per_point = canvas.scale as f32;
+            let corner = winit::dpi::LogicalPosition::new(points.0, points.1).to_physical(scale);
+            input.on_event(&WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: corner });
+            let at = input.take(0.0).pointer.expect("the pointer");
+            assert!((at.x - size.x).abs() < 1.0 && (at.y - size.y).abs() < 1.0, "{at:?} in {size:?}");
+        }
+        assert_eq!(Canvas::of_points((0.0, 0.0), 2.0).pixels, [1, 1], "never nothing to draw on");
+    }
+
+    /// A frame that couldn't be shown is drawn again (2026-12-25: it was dropped, leaving the last one, maybe of
+    /// another size, on the screen until something else happened).
+    #[test]
+    fn a_frame_not_shown_is_drawn_again() {
+        let mut ctx = Context::new();
+        ctx.fonts.set_system_fonts(false);
+        let still = ctx.run(Default::default(), Rect::from_min_size(vec2(0.0, 0.0), vec2(100.0, 100.0)), |_| {});
+        let now = Instant::now();
+        assert_eq!(next_frame(&still, &Ok(()), now), still.repaint_delay().map(|wait| now + wait), "shown: only when it asks");
+        assert!(next_frame(&still, &Err::<(), _>(Missed::NoPicture), now).is_some_and(|at| at <= now + std::time::Duration::from_millis(100)));
+        assert_eq!(again_in(Missed::Hidden, true), None, "macOS says when it's seen again");
+        assert!(again_in(Missed::Hidden, false).is_some());
     }
 
     #[test]

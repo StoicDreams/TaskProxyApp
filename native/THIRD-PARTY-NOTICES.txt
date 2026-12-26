@@ -4464,13 +4464,13 @@ yoke-derive
 
 zbus
   Licence: MIT
-  By: Zeeshan Ali Khan <zeeshanak@gnome.org>
+  By: Zeeshan Ali Khan <zeeshanak@gnome.org>, Zeeshan Ali Khan <zeenix@z-gala.xyz>
   Source: https://github.com/z-galaxy/zbus/
   Texts: [478] LICENSE
 
 zbus_macros
   Licence: MIT
-  By: Marc-André Lureau <marcandre.lureau@redhat.com>, Zeeshan Ali Khan <zeeshanak@gnome.org>
+  By: Marc-André Lureau <marcandre.lureau@redhat.com>, Zeeshan Ali Khan <zeeshanak@gnome.org>, Zeeshan Ali Khan <zeenix@z-gala.xyz>
   Source: https://github.com/z-galaxy/zbus/
   Texts: [478] LICENSE
 
