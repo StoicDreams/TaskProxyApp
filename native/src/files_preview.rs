@@ -24,6 +24,8 @@ pub enum Preview {
         texture: TextureId,
         width: u32,
         height: u32,
+        /// Some of it can be seen through, so it's shown on a checkerboard.
+        see_through: bool,
     },
     Failed(String),
 }
@@ -142,6 +144,7 @@ struct Picture {
     pixels: Option<DecodedImage>,
     texture: Option<fabric_ui::TextureId>,
     size: (u32, u32),
+    see_through: bool,
 }
 
 /// How many pixels an SVG preview is drawn at, across its longer side.
@@ -155,7 +158,7 @@ fn svg_picture(text: &str) -> Result<Picture, String> {
     let scale = SVG_PREVIEW_PX / w.max(h).max(1.0);
     let size = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
     let pixels = fabric_ui::svg::rasterize(text, size.0, size.1).map_err(|err| format!("{err:?}"))?;
-    Ok(Picture { pixels: Some(pixels), texture: None, size })
+    Ok(Picture { see_through: see_through(&pixels), pixels: Some(pixels), texture: None, size })
 }
 
 enum Made {
@@ -289,10 +292,10 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
             let size = ui.available_width().min(ui.available_height()).clamp(16.0, 512.0);
             shown = Some(ui.icon_labeled(icon, size, &name).rect);
         }
-        Some(Made::Picture(Svg::Ready(Ok(Picture { texture: Some(texture), size: (w, h), .. })))) => {
+        Some(Made::Picture(Svg::Ready(Ok(Picture { texture: Some(texture), size: (w, h), see_through, .. })))) => {
             let room = ui.available_width().min(ui.available_height()).clamp(16.0, 512.0);
             let scale = room / (*w).max(*h).max(1) as f32;
-            shown = Some(ui.image_labeled(*texture, fabric_ui::vec2(*w as f32 * scale, *h as f32 * scale), &name).rect);
+            shown = Some(picture_on_checks(ui, *texture, vec2(*w as f32 * scale, *h as f32 * scale), &name, *see_through));
         }
         Some(Made::Picture(Svg::Ready(Ok(_)))) => {}
         // (Looked at again a moment later: the drawing wakes nothing)
@@ -337,14 +340,47 @@ pub fn panic_reason(panic: &(dyn std::any::Any + Send)) -> String {
     if why.is_empty() { String::new() } else { format!(" ({why})") }
 }
 
+/// Whether any of an image's pixels can be seen through.
+pub fn see_through(image: &DecodedImage) -> bool {
+    image.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255)
+}
+
+/// A picture named `name`, on a checkerboard when some of it can be seen through, as image editors show one: a faint or
+/// dark picture straight on the page looked like nothing was drawn (2026-12-26: a shadow on a dark theme). Where it is.
+pub fn picture_on_checks(ui: &mut Ui, texture: TextureId, size: fabric_ui::Vec2, name: &str, see_through: bool) -> fabric_ui::Rect {
+    if see_through {
+        let at = fabric_ui::Rect::from_min_size(ui.cursor(), size);
+        checks(ui, at);
+    }
+    ui.image_labeled(texture, size, name).rect
+}
+
+/// The most squares a checkerboard has along a side.
+const MOST_CHECKS: f32 = 48.0;
+
+/// A checkerboard of two greys over `rect`, which both dark and light pictures show on.
+fn checks(ui: &mut Ui, rect: fabric_ui::Rect) {
+    let grey = |g: f32| fabric_ui::Color::rgb(g, g, g);
+    ui.paint_rect(rect, grey(0.78), 0.0);
+    let side = (rect.width().max(rect.height()) / MOST_CHECKS).max(8.0);
+    let (across, down) = ((rect.width() / side).ceil() as usize, (rect.height() / side).ceil() as usize);
+    for y in 0..down {
+        for x in (y % 2..across).step_by(2) {
+            let min = rect.min + vec2(x as f32 * side, y as f32 * side);
+            let max = vec2((min.x + side).min(rect.max.x), (min.y + side).min(rect.max.y));
+            ui.paint_rect(fabric_ui::Rect::from_min_max(min, max), grey(0.59), 0.0);
+        }
+    }
+}
+
 /// An image (`preview`, as read) fitted to the room there is and never drawn larger than it is, named `name`.
 /// Where its picture is, once shown.
 pub fn image_ui(ui: &mut Ui, preview: &mut Option<Preview>, name: &str) -> Option<fabric_ui::Rect> {
     if let Some(Preview::Decoded(image)) = preview {
         let image = std::mem::replace(image, DecodedImage { width: 0, height: 0, rgba: Vec::new() });
-        let (width, height) = (image.width, image.height);
+        let (width, height, see_through) = (image.width, image.height, see_through(&image));
         *preview = Some(match ui.ctx().load_image(image.width, image.height, image.rgba) {
-            Some(texture) => Preview::Shown { texture, width, height },
+            Some(texture) => Preview::Shown { texture, width, height, see_through },
             None => Preview::Failed(String::from("This image has no pixels to show.")),
         });
     }
@@ -355,12 +391,13 @@ pub fn image_ui(ui: &mut Ui, preview: &mut Option<Preview>, name: &str) -> Optio
         Some(Preview::Failed(err)) => {
             ui.wrapped_label(err);
         }
-        Some(Preview::Shown { texture, width, height }) => {
+        Some(Preview::Shown { texture, width, height, see_through }) => {
+            let see_through = *see_through;
             let (texture, width, height) = (*texture, *width as f32, *height as f32);
             ui.weak(&format!("{width} × {height} pixels"));
             let (room_w, room_h) = (ui.available_width(), ui.available_height());
             let scale = (room_w / width).min(room_h / height).min(1.0);
-            return Some(ui.image_labeled(texture, vec2(width * scale, height * scale), name).rect);
+            return Some(picture_on_checks(ui, texture, vec2(width * scale, height * scale), name, see_through));
         }
         None => {}
     }
@@ -498,6 +535,37 @@ mod tests {
         crate::ui::settle(&mut harness);
         assert!(harness.query(fabric_ui::Role::Image, "logo.svg").is_some(), "{}", harness.tree().dump());
         assert_eq!(RASTERIZED_HERE.with(|n| n.get()), before, "drawn on the window's thread");
+    }
+
+    /// A picture that's nearly all see-through and dark is seen on a dark page, an image's and an SVG's alike: it's on
+    /// a checkerboard, where a solid one has none (2026-12-26: straight on the page, it looked like no picture at all).
+    #[test]
+    fn a_faint_dark_picture_is_seen_on_a_dark_page() {
+        // The brightest pixel drawn over black, once the picture is shown
+        let brightest = |mut harness: fabric_ui::Harness<'_>| {
+            crate::ui::settle(&mut harness);
+            let picture = harness.query(fabric_ui::Role::Image, "a").expect("the picture").rect;
+            assert!(picture.width() >= 40.0, "{picture:?}");
+            let out = harness.output().clone();
+            let mut renderer = fabric_ui::SoftwareRenderer::new([600, 600], fabric_ui::ImageFormat::Rgba8);
+            let pixels = renderer.render(&mut harness.ctx().fonts, &out, 1.0, fabric_ui::Color::BLACK).unwrap().to_vec();
+            let (cx, cy) = (picture.center().x as usize, picture.center().y as usize);
+            (cy - 10..cy + 10).flat_map(|y| (cx - 10..cx + 10).map(move |x| (y * 600 + x) * 4)).map(|i| pixels[i]).max().unwrap()
+        };
+        let image = |alpha: u8| {
+            let mut preview = Some(Preview::Decoded(DecodedImage { width: 40, height: 40, rgba: [0, 0, 0, alpha].repeat(1600) }));
+            brightest(fabric_ui::Harness::new(move |ui| {
+                image_ui(ui, &mut preview, "a");
+            }))
+        };
+        assert!(image(100) > 60, "a faint image can't be told from the page");
+        assert_eq!(image(255), 0, "a solid one covers what's under it");
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="#000" fill-opacity="0.4"/></svg>"##;
+        let (mut sites, mut drawing) = (crate::site_view::Sites::default(), None);
+        let drawn = brightest(fabric_ui::Harness::new(move |ui| {
+            draw_text(ui, &mut sites, "k", "a", Drawn::Svg, svg, &mut drawing);
+        }));
+        assert!(drawn > 60, "a faint SVG can't be told from the page");
     }
 
     #[test]

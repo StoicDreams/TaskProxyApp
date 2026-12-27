@@ -23,7 +23,8 @@ const MOST_TREE_NODES: usize = 2_000;
 pub enum Picture {
     Reading,
     Decoded(std::sync::Arc<fabric_ui::images::DecodedImage>),
-    Shown(TextureId, f32, f32),
+    /// Its texture and size, and whether some of it can be seen through.
+    Shown(TextureId, f32, f32, bool),
     Failed(String),
 }
 
@@ -211,7 +212,7 @@ impl Pages {
             return;
         }
         self.requests.parsed.remove(key);
-        if let Some(Sent { picture: Some(Picture::Shown(old, _, _)), .. }) = self.requests.sent.insert(key.to_string(), Sent { busy: true, answer: None, picture: None }) {
+        if let Some(Sent { picture: Some(Picture::Shown(old, ..)), .. }) = self.requests.sent.insert(key.to_string(), Sent { busy: true, answer: None, picture: None }) {
             self.requests.to_free.push(old);
         }
         let (request, answer_key, project) = (code.to_string(), key.to_string(), self.open_project_id());
@@ -301,14 +302,14 @@ impl Pages {
         if let Some(Picture::Decoded(image)) = &sent.picture {
             let (width, height) = (image.width, image.height);
             sent.picture = Some(match ui.ctx().load_image(width, height, image.rgba.clone()) {
-                Some(texture) => Picture::Shown(texture, width as f32, height as f32),
+                Some(texture) => Picture::Shown(texture, width as f32, height as f32, crate::files::preview::see_through(image)),
                 None => Picture::Failed(String::from("This picture has no pixels to show.")),
             });
         }
         match &sent.picture {
-            Some(Picture::Shown(texture, width, height)) => {
+            Some(Picture::Shown(texture, width, height, see_through)) => {
                 let scale = (ui.available_width() / width).min(1.0);
-                ui.image_labeled(*texture, vec2(width * scale, height * scale), "The answer's picture");
+                crate::files::preview::picture_on_checks(ui, *texture, vec2(width * scale, height * scale), "The answer's picture", *see_through);
             }
             Some(Picture::Failed(why)) => {
                 ui.weak(why);
@@ -341,7 +342,7 @@ impl Pages {
     /// A picture decoded: shown next frame.
     pub(super) fn answer_picture(&mut self, key: String, result: Result<fabric_ui::images::DecodedImage, String>) {
         if let Some(sent) = self.requests.sent.get_mut(&key) {
-            if let Some(Picture::Shown(old, _, _)) = sent.picture.take() {
+            if let Some(Picture::Shown(old, ..)) = sent.picture.take() {
                 self.requests.to_free.push(old);
             }
             sent.picture = Some(match result {
@@ -395,7 +396,7 @@ impl Pages {
         }
         let answer = result.clone();
         self.requests.parsed.remove(&key);
-        if let Some(Sent { picture: Some(Picture::Shown(old, _, _)), .. }) = self.requests.sent.insert(key.clone(), Sent { busy: false, answer: Some(result.map(std::rc::Rc::new)), picture: None }) {
+        if let Some(Sent { picture: Some(Picture::Shown(old, ..)), .. }) = self.requests.sent.insert(key.clone(), Sent { busy: false, answer: Some(result.map(std::rc::Rc::new)), picture: None }) {
             self.requests.to_free.push(old);
         }
         if let Ok(answer) = answer {

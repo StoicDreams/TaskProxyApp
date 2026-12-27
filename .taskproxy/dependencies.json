@@ -1,5 +1,5 @@
 {
-  "checked": 1798237842816,
+  "checked": 1798332548666,
   "dependencies": [
     {
       "current": "1.0.157",
@@ -47,7 +47,7 @@
       "vulnerable": []
     },
     {
-      "current": "0.1.8",
+      "current": "0.1.9",
       "dev": true,
       "file": "e2e/Cargo.toml",
       "inRange": "0.1.9",
@@ -56,9 +56,9 @@
       "newest": "0.1.9",
       "notices": [],
       "range": "0.1",
-      "step": "patch",
-      "update": "cargo update -p fabric_media --precise 0.1.9",
-      "updateInRange": "cargo update -p fabric_media --precise 0.1.9",
+      "step": "",
+      "update": null,
+      "updateInRange": null,
       "vulnerable": []
     },
     {
@@ -155,7 +155,7 @@
       "vulnerable": []
     },
     {
-      "current": "0.1.8",
+      "current": "0.1.9",
       "dev": false,
       "file": "native/Cargo.toml",
       "inRange": "0.1.9",
@@ -164,9 +164,9 @@
       "newest": "0.1.9",
       "notices": [],
       "range": "0.1",
-      "step": "patch",
-      "update": "cargo update -p fabric_media --precise 0.1.9",
-      "updateInRange": "cargo update -p fabric_media --precise 0.1.9",
+      "step": "",
+      "update": null,
+      "updateInRange": null,
       "vulnerable": []
     },
     {
@@ -698,7 +698,7 @@
       "vulnerable": []
     },
     {
-      "current": "8.1.1",
+      "current": "8.1.2",
       "dev": false,
       "file": "services/Cargo.toml",
       "inRange": "8.1.2",
@@ -707,9 +707,9 @@
       "newest": "8.1.2",
       "notices": [],
       "range": "8.0.0",
-      "step": "patch",
-      "update": "cargo update -p fastembed --precise 8.1.2",
-      "updateInRange": "cargo update -p fastembed --precise 8.1.2",
+      "step": "",
+      "update": null,
+      "updateInRange": null,
       "vulnerable": []
     },
     {

@@ -690,14 +690,14 @@ impl PageMedia {
         let preview = self.images.get_mut(path)?;
         if let Preview::Decoded(image) = preview {
             let image = std::mem::replace(image, fabric_ui::images::DecodedImage { width: 0, height: 0, rgba: Vec::new() });
-            let (width, height) = (image.width, image.height);
+            let (width, height, see_through) = (image.width, image.height, crate::files::preview::see_through(&image));
             *preview = match ui.ctx().load_image(width, height, image.rgba) {
-                Some(texture) => Preview::Shown { texture, width, height },
+                Some(texture) => Preview::Shown { texture, width, height, see_through },
                 None => Preview::Failed(String::from("This picture has no pixels to show.")),
             };
         }
         match preview {
-            Preview::Shown { texture, width, height } => Some((*texture, *width as f32, *height as f32)),
+            Preview::Shown { texture, width, height, .. } => Some((*texture, *width as f32, *height as f32)),
             _ => None,
         }
     }
