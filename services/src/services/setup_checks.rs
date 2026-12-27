@@ -390,7 +390,7 @@ pub async fn setup_check(app: AppCtx) -> Result<Value, String> {
         let missing: Vec<String> = setup.requirements.iter().zip(&checked).filter(|(r, c)| !r.variable.is_empty() && c["state"] == "missing").map(|(r, _)| r.variable.clone()).collect();
         let configure = super::setup_detect::configure_steps(&root, &setup.requirements, &missing);
         // (Without PowerShell, scripts are shown and run as Proxy Terminal's)
-        json!({ "system": this_system(), "requirements": checked, "configure": configure, "pwsh": os.find_pwsh().is_some() })
+        json!({ "system": this_system(), "requirements": checked, "configure": configure, "pwsh": os.find_pwsh().is_some_and(|program| !crate::os::is_windows_powershell(&program)) })
     })
     .await
     .map_err(|err| err.to_string())

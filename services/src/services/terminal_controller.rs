@@ -94,131 +94,12 @@ pub(crate) struct ScriptStarted {
     pub shell: String,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PowerShellStatus {
-    pub installed: bool,
-    pub executable: String,
-    pub can_auto_install: bool,
-    pub install_command: String,
-    pub instructions: String,
-}
-
 /// Finds PowerShell: whether it's installed, and its program. This computer remembers it once found, since each look
 /// starts programs.
 pub(crate) fn resolve_pwsh(os: &dyn Os) -> (bool, String) {
     match os.find_pwsh() {
         Some(program) => (true, program),
         None => (false, String::new()),
-    }
-}
-
-/// How long `which` may take.
-const WHICH_LIMIT: Duration = Duration::from_secs(10);
-
-fn is_command_available(os: &dyn Os, cmd: &str) -> bool {
-    let program = if cfg!(windows) { "where" } else { "which" };
-    os.run(&Spec::new(program).arg(cmd), Some(WHICH_LIMIT))
-        .is_ok_and(|ran| ran.success())
-}
-
-fn get_install_info(os: &dyn Os) -> (bool, String, String) {
-    install_info(|cmd| is_command_available(os, cmd))
-}
-
-/// Whether PowerShell can be installed automatically, the command that does it, and instructions,
-/// given which commands are available. Taking the check as a parameter lets tests try each kind of machine.
-fn install_info(is_command_available: impl Fn(&str) -> bool) -> (bool, String, String) {
-    #[cfg(target_os = "windows")]
-    {
-        if is_command_available("winget") {
-            (true, "winget install --id Microsoft.PowerShell --source winget".to_string(), "We recommend installing PowerShell Core using Winget.\n\nClick the **Install PowerShell** button below to install it automatically.".to_string())
-        } else {
-            (false, "".to_string(), "Please download and install PowerShell from the [official GitHub releases page](https://github.com/PowerShell/PowerShell/releases).".to_string())
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if is_command_available("brew") {
-            (true, "brew install --cask powershell".to_string(), "We recommend installing PowerShell using Homebrew.\n\nClick the **Install PowerShell** button below to install it automatically.".to_string())
-        } else {
-            (false, "".to_string(), "Please download and install the macOS PKG from the [official GitHub releases page](https://github.com/PowerShell/PowerShell/releases) or install Homebrew first.".to_string())
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if is_command_available("yay") {
-            (true, "yay -S powershell-bin --noconfirm".to_string(), "Since you are on an Arch-based system with `yay`, we can install PowerShell from the AUR.\n\nClick the **Install PowerShell** button below to install it automatically.".to_string())
-        } else if is_command_available("paru") {
-            (true, "paru -S powershell-bin --noconfirm".to_string(), "Since you are on an Arch-based system with `paru`, we can install PowerShell from the AUR.\n\nClick the **Install PowerShell** button below to install it automatically.".to_string())
-        } else if is_command_available("pacman") {
-            (false, "".to_string(), "You are on an Arch-based system. Please install an AUR helper like `yay` or `paru`, and then run `yay -S powershell-bin` in your terminal.".to_string())
-        } else if is_command_available("apt-get") {
-            (false, "".to_string(), "You are on a Debian/Ubuntu-based system. Please run the following command in your terminal manually:\n\n```bash\nsudo apt-get update && sudo apt-get install -y powershell\n```".to_string())
-        } else if is_command_available("dnf") {
-            (false, "".to_string(), "You are on a Fedora/RHEL-based system. Please run the following command in your terminal manually:\n\n```bash\nsudo dnf install -y powershell\n```".to_string())
-        } else {
-            (false, "".to_string(), "Please see the [official Microsoft documentation](https://learn.microsoft.com/en-us/powershell/scripting/install/installing-powershell-on-linux) for instructions on how to install PowerShell for your specific Linux distribution.".to_string())
-        }
-    }
-}
-
-pub(crate) async fn get_powershell_status(app: &AppCtx) -> Result<PowerShellStatus, String> {
-    let os = crate::os::of(app);
-    let ((installed, executable), (can_auto_install, install_command, instructions)) =
-        task::spawn_blocking(move || (resolve_pwsh(os.as_ref()), get_install_info(os.as_ref())))
-            .await
-            .map_err(|e| e.to_string())?;
-    Ok(PowerShellStatus {
-        installed,
-        executable,
-        can_auto_install,
-        install_command,
-        instructions,
-    })
-}
-
-pub(crate) async fn auto_install_powershell(app: &AppCtx) -> Result<String, String> {
-    let os = crate::os::of(app);
-    let looking = os.clone();
-    let (can_auto_install, command, _) =
-        task::spawn_blocking(move || get_install_info(looking.as_ref()))
-            .await
-            .map_err(|e| e.to_string())?;
-    if !can_auto_install || command.is_empty() {
-        return Err("Auto-installation is not supported on this system.".into());
-    }
-    task::spawn_blocking(move || install_with(os.as_ref(), &command, INSTALL_LIMIT))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-/// How long installing PowerShell may take. An install waiting on something that never comes (a password asked on
-/// the terminal the app started from, a package manager's lock) is ended then, so it can't hold the app's runtime,
-/// which waits for its blocking work as the app closes.
-const INSTALL_LIMIT: Duration = Duration::from_secs(15 * 60);
-
-/// Runs PowerShell's install command, ending it once it has taken `limit`.
-fn install_with(os: &dyn Os, command: &str, limit: Duration) -> Result<String, String> {
-    #[cfg(target_os = "windows")]
-    let (prog, args) = ("cmd", vec!["/c", command]);
-    #[cfg(not(target_os = "windows"))]
-    let (prog, args) = ("sh", vec!["-c", command]);
-    let result = os
-        .run(&Spec::new(prog).args(args).tree(), Some(limit))
-        .map_err(|e| format!("Failed to run install command: {}", e))?;
-    if result.success() {
-        Ok("PowerShell installed successfully. Please refresh Terminals.".to_string())
-    } else if result.exit.is_none() {
-        Err(format!(
-            "Installation was stopped after {} minutes without finishing.",
-            limit.as_secs() / 60
-        ))
-    } else {
-        Err(format!(
-            "Installation failed:\n{}",
-            String::from_utf8_lossy(&result.stderr)
-        ))
     }
 }
 
@@ -418,14 +299,14 @@ const STARTUP_QUERY_WINDOW: usize = 256;
 /// terminal live, and never for replayed output, so a script started from a page waited forever. This
 /// answers that first question itself and removes it from the output, so the view cannot answer it
 /// again into the script's input. Questions the script asks later reach the view as before.
-struct StartupCursorQuery {
+pub(crate) struct StartupCursorQuery {
     watching: bool,
     seen: usize,
     held: Vec<u8>,
 }
 
 impl StartupCursorQuery {
-    fn new(watching: bool) -> Self {
+    pub(crate) fn new(watching: bool) -> Self {
         Self {
             watching,
             seen: 0,
@@ -434,7 +315,7 @@ impl StartupCursorQuery {
     }
 
     /// The output to pass on, and whether the startup question was just found and must be answered.
-    fn filter(&mut self, bytes: &[u8]) -> (Vec<u8>, bool) {
+    pub(crate) fn filter(&mut self, bytes: &[u8]) -> (Vec<u8>, bool) {
         if !self.watching {
             return (bytes.to_vec(), false);
         }
@@ -463,7 +344,7 @@ impl StartupCursorQuery {
     }
 
     /// Output held back when the script ends.
-    fn finish(&mut self) -> Vec<u8> {
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.held)
     }
 }
@@ -710,6 +591,11 @@ pub(crate) async fn spawn_script(
             script_shell::translates(&script_text, if is_existing_file { script_dir.as_deref() } else { None }, &project_dir)
         })?,
     };
+    // (Windows PowerShell reads a script without a byte order mark in the computer's old code page, where the bytes of a
+    // dash or a curly quote become quotes, and the script fails to parse)
+    if temp_cleanup.is_some() && matches!(&runner, script_shell::Runner::Pwsh(program) if crate::os::is_windows_powershell(program)) && !script_text.is_ascii() {
+        fs::write(&script_path, format!("\u{feff}{}", script_text.trim_start_matches('\u{feff}'))).map_err(|e| format!("Failed to write temp script: {}", e))?;
+    }
     let executable = runner.program().to_string();
     let shell = runner.name().to_string();
     if in_separate_window {
@@ -809,7 +695,7 @@ pub(crate) async fn spawn_script(
     // A pseudo-terminal lets scripts redraw progress, show colors, and take input. Scripts still run
     // with piped output if one cannot be opened.
     let pty = match os.start_pty(
-        &pty_spec(os.as_ref(), &executable, &pwsh_args, &working_dir, env),
+        &pty_spec(os.as_ref(), &executable, &pwsh_args, &working_dir, env).limits(performance::saved_limits(app_handle)),
         pty_size(cols, rows),
     ) {
         Ok(process) => Some(process),
@@ -879,7 +765,8 @@ pub(crate) async fn spawn_script(
             .piped_out()
             .piped_err()
             .own_group()
-            .end_on_drop();
+            .end_on_drop()
+            .limits(performance::saved_limits(app_handle));
         let started = os
             .start(&spec)
             .map_err(|e| format!("Failed to spawn script: {}", e))?;
@@ -1307,29 +1194,6 @@ mod tests {
     use crate::os::{Call, Played};
     use crate::services::runs::{RunInfo, Runs};
 
-    /// An install that never ends (a password asked on a terminal nobody sees) is ended at its limit instead of
-    /// holding a runtime thread forever, which the app's runtime waits for as it closes.
-    #[test]
-    fn an_install_that_never_ends_is_stopped_at_its_limit() {
-        let played = Played::new();
-        let shell = if cfg!(windows) { "cmd" } else { "sh" };
-        played.program(shell, |call| {
-            call.wait_until_ended();
-            0
-        });
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let installing = played.clone();
-        std::thread::spawn(move || {
-            let _ = done_tx.send(install_with(&installing, "yay -S powershell-bin", Duration::from_millis(50)));
-        });
-        let ended = done_rx
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the install was never stopped");
-        assert!(ended.unwrap_err().contains("stopped"));
-        // (So what the install started is ended with it)
-        assert!(played.calls_of(shell)[0].spec.tree, "run as a tree");
-    }
-
     /// An app on a played computer whose PowerShell plays `pwsh`, and a project folder to run in.
     fn played_app(
         pwsh: impl Fn(Call) -> i32 + Send + Sync + 'static,
@@ -1689,6 +1553,29 @@ mod tests {
         assert!(bare.calls_of("pwsh").is_empty());
     }
 
+    /// With only Windows PowerShell, a script Proxy Terminal can't translate runs with it, given a byte order mark so a
+    /// dash or curly quote in it is read as written (2026-12-27).
+    #[tokio::test]
+    async fn windows_powershell_runs_what_proxy_terminal_cant_with_its_text_read_as_written() {
+        let (app, _, target, _dir) = played_app(|_| 0);
+        let bare = crate::os::play(&app);
+        play_proxy_terminal(&bare);
+        let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = read.clone();
+        bare.program("powershell", move |call| {
+            if let Some(file) = call.arg_after("-File") {
+                kept.lock().unwrap().push(fs::read(file).unwrap());
+            }
+            0
+        });
+        let (info, _) = run_to_end(&app, &target, "Write-Host 'one – two'\nGet-AzVM").await;
+        assert_eq!((info.shell.as_str(), info.exit_code), ("Windows PowerShell", Some(0)));
+        assert_eq!(read.lock().unwrap().pop().unwrap(), "\u{feff}Write-Host 'one – two'\nGet-AzVM".as_bytes());
+        let (info, output) = run_to_end(&app, &target, "Write-Host 'one – two'").await;
+        assert_eq!(info.shell, "Proxy Terminal");
+        assert!(output.contains("one – two"), "{output:?}");
+    }
+
     /// Without PowerShell, a script Proxy Terminal can't translate says what it can't, and nothing starts.
     #[tokio::test]
     async fn without_powershell_a_script_proxy_terminal_cant_translate_says_what_it_cant() {
@@ -1829,64 +1716,5 @@ mod tests {
         write_private_file(&path, "secret").unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-    }
-
-    const PACKAGE_TOOLS: [&str; 7] = ["winget", "brew", "yay", "paru", "pacman", "apt-get", "dnf"];
-
-    #[test]
-    fn install_info_always_has_instructions_and_a_command_only_when_it_can_install() {
-        let mut machines: Vec<Vec<&str>> = vec![vec![]];
-        machines.extend(PACKAGE_TOOLS.iter().map(|tool| vec![*tool]));
-        machines.push(PACKAGE_TOOLS.to_vec());
-        for tools in machines {
-            let (can_install, command, instructions) = install_info(|cmd| tools.contains(&cmd));
-            assert!(!instructions.is_empty(), "no instructions with {:?}", tools);
-            assert_eq!(can_install, !command.is_empty(), "with {:?}", tools);
-            if can_install {
-                assert!(
-                    instructions.contains("Install PowerShell"),
-                    "with {:?}",
-                    tools
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn with_no_package_tools_powershell_is_installed_by_hand() {
-        let (can_install, command, _) = install_info(|_| false);
-        assert!(!can_install);
-        assert!(command.is_empty());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn on_linux_an_aur_helper_installs_powershell_and_yay_is_preferred() {
-        let (can_install, command, _) = install_info(|cmd| cmd == "yay" || cmd == "paru");
-        assert!(can_install);
-        assert_eq!(command, "yay -S powershell-bin --noconfirm");
-        let (can_install, command, _) = install_info(|cmd| cmd == "paru");
-        assert!(can_install);
-        assert!(command.starts_with("paru "));
-        let (can_install, _, instructions) = install_info(|cmd| cmd == "pacman");
-        assert!(!can_install);
-        assert!(instructions.contains("AUR helper"));
-        let (can_install, _, instructions) = install_info(|cmd| cmd == "apt-get");
-        assert!(!can_install);
-        assert!(instructions.contains("apt-get install -y powershell"));
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn on_windows_winget_installs_powershell() {
-        assert!(install_info(|cmd| cmd == "winget").0);
-        assert!(!install_info(|_| false).0);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn on_macos_homebrew_installs_powershell() {
-        assert!(install_info(|cmd| cmd == "brew").0);
-        assert!(!install_info(|_| false).0);
     }
 }

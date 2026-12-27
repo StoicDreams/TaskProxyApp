@@ -62,7 +62,7 @@ subtitle: ""
 - **Answering Prompts**: When a script asks a question, such as `Read-Host` or a "Continue? [Y/N]" prompt, click the terminal and type your answer. Ctrl+C copies selected text, and otherwise stops the script.
 - **Queue**: With **Queue** on (above the script), a script run from Terminals, Files or Parts while another runs in the project waits for it to end. **Separate Window** runs scripts in a terminal window of their own.
 - **Filtering**: **Live**, **Saved**, **Page**, **Running**, **All Running** and **Finished** filter the scripts listed: the live terminal for commands typed in it, the project's saved scripts, the scripts run from the project's pages, those running in this project or any, and those that ended.
-- **PowerShell Requirement**: Task Proxy runs scripts with PowerShell. When it isn't found, Terminals shows how to install it, and **Install PowerShell** where it can be installed from there.
+- **Nothing to Install**: Task Proxy runs scripts itself with Proxy Terminal, which is built into it, so no terminal or PowerShell needs installing. When PowerShell 7 is installed, scripts run with that unless **Run PowerShell Scripts With** in Settings says otherwise. A script that uses something Proxy Terminal can't translate says what and on which line; on Windows, the Windows PowerShell that comes with it runs that script instead.
 
 <!-- tab: Scripts That Open Terminals -->
 

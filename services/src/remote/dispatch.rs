@@ -759,7 +759,6 @@ mod tests {
         "plugin_notifications",
         "plugin_settings",
         "myfi_account",
-        "get_powershell_status",
         "init_emoji_search",
         "search_emojis",
         "patch_app_data",

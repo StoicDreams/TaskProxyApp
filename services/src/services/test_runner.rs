@@ -23,7 +23,7 @@ mod pytest;
 pub mod repos;
 pub mod xml;
 
-use crate::os::{Os, Spec};
+use crate::os::Os;
 use crate::prelude::*;
 use crate::services::runs::{self, RunRequest, Runs};
 use regex::Regex;
@@ -195,10 +195,9 @@ impl Filter {
     }
 }
 
-/// Runs list commands in a project's root through PowerShell.
+/// Runs list commands in a project's root, as `script_shell::command` does.
 pub struct Lister<'a> {
     pub os: &'a dyn Os,
-    pub pwsh: String,
     pub root: &'a Path,
     /// The project's variables passed to its programs (`project_env`).
     pub env: &'a [(String, String)],
@@ -209,8 +208,8 @@ pub struct Lister<'a> {
 impl Lister<'_> {
     /// What `script` printed, or why it failed (the end of what it printed).
     pub fn command(&self, script: &str) -> Result<String, String> {
-        let spec = Spec::new(&self.pwsh).args(["-NoProfile", "-NonInteractive", "-Command", script]).cwd(self.root).project_vars(self.env);
-        let ran = self.os.run(&spec, Some(LIST_LIMIT)).map_err(|err| format!("PowerShell couldn't start: {err}"))?;
+        let spec = super::script_shell::command(self.os, script)?.cwd(self.root).project_vars(self.env);
+        let ran = self.os.run(&spec, Some(LIST_LIMIT)).map_err(|err| format!("The command couldn't start: {err}"))?;
         let out = String::from_utf8_lossy(&ran.stdout).to_string();
         if ran.success() {
             return Ok(out);
@@ -964,7 +963,7 @@ pub fn failed_lines(root: &Path, kept: &Kept, path: &str) -> Vec<u32> {
 }
 
 /// Whether each framework the open project uses can collect coverage here: `ready`, `missing` (what's missing and
-/// the command installing it, for Terminals) or `unavailable` (why). Looking runs PowerShell, so it needs a trusted
+/// the command installing it, for Terminals) or `unavailable` (why). Looking runs commands, so it needs a trusted
 /// project.
 pub async fn tests_coverage_tools(app: &AppCtx) -> Result<Value, String> {
     let root = open_root(app)?;
@@ -973,10 +972,7 @@ pub async fn tests_coverage_tools(app: &AppCtx) -> Result<Value, String> {
     let env = super::project_env::for_project(app, &root).await;
     crate::app::spawn_blocking(move || {
         let found: Vec<Framework> = Framework::ALL.into_iter().filter(|f| f.found_in(&root)).collect();
-        let Some(pwsh) = os.find_pwsh() else {
-            return found.iter().map(|f| json!({ "framework": f, "label": f.label(), "state": "unavailable", "why": "PowerShell (pwsh) isn't installed, and coverage is collected through it." })).collect::<Vec<_>>();
-        };
-        let lister = Lister { os: os.as_ref(), pwsh, root: &root, env: &env, solutions: &[] };
+        let lister = Lister { os: os.as_ref(), root: &root, env: &env, solutions: &[] };
         found
             .iter()
             .map(|f| match coverage::tool_for(&lister, *f) {
@@ -1096,13 +1092,7 @@ pub fn list_all(os: &dyn Os, root: &Path, env: &[(String, String)], solutions: &
     if found.is_empty() {
         return (tests, errors);
     }
-    let Some(pwsh) = os.find_pwsh() else {
-        for f in found {
-            errors.insert(f, String::from("PowerShell (pwsh) isn't installed, and the tests are found through it."));
-        }
-        return (tests, errors);
-    };
-    let lister = Lister { os, pwsh, root, env, solutions };
+    let lister = Lister { os, root, env, solutions };
     for framework in found {
         let listed = match framework {
             Framework::Cargo => cargo::list(&lister),

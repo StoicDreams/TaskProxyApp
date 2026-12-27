@@ -633,7 +633,7 @@ mod tests {
                 (String::new(), 1)
             }
         });
-        let lister = Lister { os: &os, pwsh: String::from("pwsh"), root, env: &[], solutions: &[] };
+        let lister = Lister { os: &os, root, env: &[], solutions: &[] };
         let tests = list(&lister).unwrap();
         assert_eq!(tests.iter().map(|t| t.run.as_str()).collect::<Vec<_>>(), vec!["Shop.Tests.CartTests.Adds", "Shop.Tests.CartTests.Totals", "Shop.Tests.PriceTests.Rounds"]);
         assert!(asked.lock().unwrap()[0].contains("--solution 'Shop.slnx' --list-tests json"), "{:?}", asked.lock().unwrap());
@@ -644,7 +644,7 @@ mod tests {
         // (Without its global.json, VSTest's command)
         std::fs::remove_file(root.join("global.json")).unwrap();
         let (os, asked) = played(|_| (String::new(), 0));
-        let lister = Lister { os: &os, pwsh: String::from("pwsh"), root, env: &[], solutions: &[] };
+        let lister = Lister { os: &os, root, env: &[], solutions: &[] };
         assert_eq!(list(&lister), Ok(Vec::new()));
         assert_eq!(asked.lock().unwrap().clone(), vec![String::from("& dotnet test 'Shop.slnx' --list-tests")]);
     }
@@ -680,10 +680,10 @@ mod tests {
         let root = dir.path();
         std::fs::write(root.join("Shop.sln"), "").unwrap();
         let (os, _) = played(|_| (String::from("Shop.Tests.csproj(3,5): error CS1002: ; expected"), 1));
-        let lister = Lister { os: &os, pwsh: String::from("pwsh"), root, env: &[], solutions: &[] };
+        let lister = Lister { os: &os, root, env: &[], solutions: &[] };
         assert_eq!(list(&lister), Err(String::from("Shop.Tests.csproj(3,5): error CS1002: ; expected")));
         let (os, _) = played(|_| (String::from("The following Tests are available:\n\tShop.Tests.CartTests.Adds\n"), 0));
-        let lister = Lister { os: &os, pwsh: String::from("pwsh"), root, env: &[], solutions: &[] };
+        let lister = Lister { os: &os, root, env: &[], solutions: &[] };
         assert!(list(&lister).is_err());
     }
 
@@ -695,7 +695,7 @@ mod tests {
         std::fs::write(root.join("Shop.sln"), "").unwrap();
         let refused = "error NU1301: Failed to retrieve information about 'Opyn.Core' from remote source 'https://nuget.pkg.github.com/opynhealth/download/opyn.core/index.json'.\nerror NU1301:   Response status code does not indicate success: 403 (Forbidden).";
         let (os, _) = played(move |_| (String::from(refused), 1));
-        let lister = Lister { os: &os, pwsh: String::from("pwsh"), root, env: &[], solutions: &[] };
+        let lister = Lister { os: &os, root, env: &[], solutions: &[] };
         let err = list(&lister).unwrap_err();
         assert!(err.starts_with("GitHub Packages took the token, but it may not read the package Opyn.Core of opynhealth."), "{err}");
         assert!(err.ends_with("403 (Forbidden)."), "{err}");

@@ -2832,15 +2832,4 @@ mod tests {
         use fabric_ui::widgets::LineTone::{Success, Warning};
         assert_eq!(tones(&shell.borrow()), vec![(0, Success), (1, Success), (2, Success), (3, Success), (5, Warning)]);
     }
-
-    /// The demo's played computer has PowerShell, so Terminals shows a played run's terminal rather than PowerShell
-    /// Not Found (2026-12-09: every terminal loop and video recorded the warning).
-    #[test]
-    fn the_demo_computer_has_powershell() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let demo = demo(&runtime).unwrap();
-        let args = taskproxy::commands::Args::new(serde_json::json!({})).unwrap();
-        let status = runtime.block_on(taskproxy::commands::from_window(&demo.app, crate::host::WINDOW, "get_powershell_status", args)).unwrap();
-        assert_eq!(status["installed"], true, "{status}");
-    }
 }

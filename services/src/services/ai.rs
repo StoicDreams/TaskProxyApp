@@ -2050,11 +2050,21 @@ async fn complete(
     Ok(cleaned)
 }
 
+/// The environment variable holding the prompt, for a command that takes it as an argument.
+const PROMPT_VARIABLE: &str = "TASKPROXY_AI_PROMPT";
+static READ_INPUT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\[(?:System\.)?Console\]::In\.ReadToEnd\(\)").expect("a pattern"));
+
 /// A command line with `{model}` reading the model from its environment variable. PowerShell passes a variable's
 /// value as one argument, whatever it holds, so it can't end a quote or start another command. The braces keep text
 /// right after `{model}` from becoming part of the variable's name.
 fn command_line(command: &str) -> String {
     command.replace("{model}", &format!("${{env:{}}}", MODEL_VARIABLE))
+}
+
+/// A command line that takes its whole input as an argument, as Cursor's does, reading the prompt from its variable
+/// instead, for Proxy Terminal, which has no `[Console]::In`.
+fn prompt_in_variable(line: &str) -> String {
+    READ_INPUT.replace_all(line, format!("$${{env:{PROMPT_VARIABLE}}}")).into_owned()
 }
 
 /// PowerShell's single quotes, including the typographic ones it also reads as single quotes.
@@ -2206,30 +2216,26 @@ async fn run_command_capped(
     limit: usize,
 ) -> Result<String, String> {
     let os = provider.reach.os();
-    let looking = os.clone();
-    let (installed, pwsh) = task::spawn_blocking(move || {
-        crate::services::terminal_controller::resolve_pwsh(looking.as_ref())
+    let (looking, line) = (os.clone(), command_line(&provider.command));
+    let (spec, in_variable) = task::spawn_blocking(move || {
+        // (PowerShell itself reads the input, however long: a variable's length is limited)
+        let powershell = looking.find_pwsh().is_some_and(|program| !crate::os::is_windows_powershell(&program));
+        let line = if powershell { line } else { prompt_in_variable(&line) };
+        super::script_shell::command(looking.as_ref(), &line).map(|spec| (spec, line.contains(PROMPT_VARIABLE)))
     })
     .await
-    .map_err(|err| err.to_string())?;
-    if !installed {
-        return Err(String::from(
-            "PowerShell is needed to run an AI command, and it isn't installed.",
-        ));
-    }
+    .map_err(|err| err.to_string())??;
     // The command and everything it starts are one tree, ended together when the request ends.
-    let mut spec = crate::os::Spec::new(pwsh)
-        .args([
-            "-NoProfile".to_string(),
-            "-NonInteractive".to_string(),
-            "-Command".to_string(),
-            command_line(&provider.command),
-        ])
+    let mut spec = spec
         .env(MODEL_VARIABLE, model)
         .piped_in()
         .piped_out()
         .piped_err()
         .tree();
+    if in_variable {
+        // (A variable can't hold a NUL: the program wouldn't start)
+        spec = spec.env(PROMPT_VARIABLE, prompt.replace('\0', ""));
+    }
     if let Some(folder) = folder.filter(|folder| folder.is_dir()) {
         spec = spec.cwd(folder);
         // (Run for a project: its variables marked to be passed to its programs, as its scripts get them)
@@ -2250,6 +2256,7 @@ async fn run_command_capped(
         if let Some(mut stdin) = stdin {
             // A command that doesn't read its input ends early, which is fine.
             let _ = stdin.write_all(prompt.as_bytes()).await;
+            let _ = stdin.flush().await;
         }
         Ok::<(), String>(())
     };
@@ -5360,6 +5367,23 @@ mod tests {
         assert!(["TOKEN1", "TOKEN2", "TOKEN3"].iter().all(|t| heard[0].1.contains(t)), "the window gets them all");
         assert!(heard[1].1.contains("Mine"), "the browser gets the provider's name");
         assert!(["TOKEN1", "TOKEN2", "TOKEN3"].iter().all(|t| !heard[1].1.contains(t)), "{}", heard[1].1);
+    }
+
+    /// Without PowerShell, an AI command runs in Proxy Terminal inside Task Proxy, one that takes the prompt as an
+    /// argument (Cursor's) too (2026-12-27: each asked for PowerShell to be installed).
+    #[tokio::test]
+    async fn an_ai_command_needs_no_powershell() {
+        let line = "agent -p --model {model} ([Console]::In.ReadToEnd())";
+        let (command, _, _dir) = on_played(command_provider(line), |_| 0);
+        let bare = crate::os::play(command.reach.0.as_ref().unwrap());
+        bare.program(crate::os::played::OWN_PROGRAM, |mut call| {
+            let said = format!("{}|{}", call.args.last().unwrap(), call.var(PROMPT_VARIABLE).unwrap_or_default());
+            call.print(&said);
+            0
+        });
+        let reply = complete(&command, "opus", "System", "User", None, Duration::from_secs(60)).await.unwrap();
+        assert!(reply.starts_with("agent -p --model ${env:TASKPROXY_AI_MODEL} (${env:TASKPROXY_AI_PROMPT})|System"), "{reply}");
+        assert!(proxsh::translate::powershell(&prompt_in_variable(&command_line(line))).is_ok());
     }
 
     #[tokio::test]

@@ -22,6 +22,23 @@ pub struct ThisComputer {
     pwsh: Mutex<Option<String>>,
 }
 
+impl ThisComputer {
+    /// Whether `spec` is a script for Proxy Terminal, which runs in Task Proxy itself.
+    fn runs_here(&self, spec: &Spec) -> bool {
+        let asks = spec.args.first().is_some_and(|arg| arg == crate::services::script_shell::PROXY_TERMINAL_ARG);
+        asks && proxy::asked(spec, self.own_program().as_deref())
+    }
+}
+
+/// The whole environment `spec` starts with, as `command` gives it.
+fn whole_env(spec: &Spec) -> Vec<(String, String)> {
+    let text = |name: OsString, value: OsString| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned());
+    let start = if spec.start_env == StartEnv::Empty { Vec::new() } else { std::env::vars_os().map(|(name, value)| text(name, value)).collect() };
+    let mut changes = if spec.start_env == StartEnv::User { crate::user_env::user_env() } else { Vec::new() };
+    changes.extend(spec.env.iter().cloned());
+    proxy::environment(start, &changes, cfg!(windows))
+}
+
 /// `spec` as a command, its environment and folder set, with no window on Windows unless it asks for one.
 fn command(spec: &Spec) -> std::process::Command {
     let mut command = std::process::Command::new(&spec.program);
@@ -93,7 +110,7 @@ impl Os for ThisComputer {
     }
 
     fn own_program(&self) -> Option<String> {
-        std::env::current_exe().ok().map(|path| running_program(path, std::process::id()).to_string_lossy().into_owned())
+        Some(running_program(std::env::current_exe().ok()?, std::process::id()).to_string_lossy().into_owned())
     }
 
     fn os_release(&self) -> Option<String> {
@@ -101,6 +118,15 @@ impl Os for ThisComputer {
     }
 
     fn start(&self, spec: &Spec) -> io::Result<Started> {
+        if self.runs_here(spec) {
+            let run = proxy::start_piped(Arc::new(ThisComputer::default()), None, spec, whole_env(spec))?;
+            return Ok(Started {
+                stdin: run.stdin.map(|pipe| Box::new(tokio::fs::File::from_std(pipe)) as WritePipe),
+                stdout: run.stdout.map(|pipe| Box::new(tokio::fs::File::from_std(pipe)) as ReadPipe),
+                stderr: run.stderr.map(|pipe| Box::new(tokio::fs::File::from_std(pipe)) as ReadPipe),
+                process: Box::new(run.process),
+            });
+        }
         let mut command = tokio::process::Command::from(command(spec));
         command.kill_on_drop(spec.end_on_drop && !spec.tree);
         let mut child = command.spawn()?;
@@ -116,6 +142,15 @@ impl Os for ThisComputer {
     }
 
     fn start_blocking(&self, spec: &Spec) -> io::Result<StartedBlocking> {
+        if self.runs_here(spec) {
+            let run = proxy::start_piped(Arc::new(ThisComputer::default()), None, spec, whole_env(spec))?;
+            return Ok(StartedBlocking {
+                stdin: run.stdin.map(|pipe| Box::new(pipe) as Box<dyn Write + Send>),
+                stdout: run.stdout.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+                stderr: run.stderr.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+                process: Box::new(run.process),
+            });
+        }
         let mut child = command(spec).spawn()?;
         let stdin = child.stdin.take().map(|pipe| Box::new(pipe) as Box<dyn Write + Send>);
         let stdout = child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>);
@@ -132,6 +167,10 @@ impl Os for ThisComputer {
     }
 
     fn start_pty(&self, spec: &Spec, size: TerminalSize) -> Result<PtyStarted, String> {
+        if self.runs_here(spec) {
+            return proxy::start_pty(Arc::new(ThisComputer::default()), None, spec, whole_env(spec), size, cfg!(windows))
+                .map_err(|err| format!("Failed to start Proxy Terminal: {err}"));
+        }
         start_pty(spec, size)
     }
 
@@ -265,8 +304,11 @@ impl Os for ThisComputer {
         {
             return Some(found.clone());
         }
-        let found = look_for_pwsh(|spec| self.run(spec, Some(PWSH_CHECK)).is_ok())?;
-        if let Ok(mut kept) = self.pwsh.lock() {
+        let found = look_for_pwsh(cfg!(windows), |name| self.var(name), |spec| self.run(spec, Some(PWSH_CHECK)).is_ok())?;
+        // (Windows PowerShell isn't kept: PowerShell installed since, by Setup or Terminals, is used at once)
+        if !super::is_windows_powershell(&found)
+            && let Ok(mut kept) = self.pwsh.lock()
+        {
             *kept = Some(found.clone());
         }
         Some(found)
@@ -638,14 +680,9 @@ impl Drop for Job {
 
 /// Starts a program in a pseudo-terminal, so it behaves as it would in a terminal window.
 fn start_pty(spec: &Spec, size: TerminalSize) -> Result<PtyStarted, String> {
-    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use portable_pty::{CommandBuilder, native_pty_system};
     let pair = native_pty_system()
-        .openpty(PtySize {
-            cols: size.cols,
-            rows: size.rows,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
+        .openpty(pty_size(size))
         .map_err(|e| format!("Failed to open a terminal: {}", e))?;
     // The script leads the terminal's session, so when it ends every program it started there is sent a hangup, which
     // closes terminal windows it opened. In a terminal window the shell leads the session instead, so ignore the
@@ -658,6 +695,9 @@ fn start_pty(spec: &Spec, size: TerminalSize) -> Result<PtyStarted, String> {
     };
     #[cfg(not(unix))]
     let mut cmd = CommandBuilder::new(&spec.program);
+    if spec.start_env == StartEnv::Empty {
+        cmd.env_clear();
+    }
     cmd.args(&spec.args);
     if let Some(cwd) = &spec.cwd {
         cmd.cwd(cwd);
@@ -691,19 +731,25 @@ fn start_pty(spec: &Spec, size: TerminalSize) -> Result<PtyStarted, String> {
     })
 }
 
-struct PtyTerminal(Mutex<Box<dyn portable_pty::MasterPty + Send>>);
+pub(super) fn pty_size(size: TerminalSize) -> portable_pty::PtySize {
+    portable_pty::PtySize { cols: size.cols, rows: size.rows, pixel_width: 0, pixel_height: 0 }
+}
+
+pub(super) struct PtyTerminal(Mutex<Box<dyn portable_pty::MasterPty + Send>>);
+
+impl PtyTerminal {
+    #[cfg(unix)]
+    pub(super) fn new(master: Box<dyn portable_pty::MasterPty + Send>) -> Self {
+        PtyTerminal(Mutex::new(master))
+    }
+}
 
 impl Terminal for PtyTerminal {
     fn resize(&self, size: TerminalSize) -> Result<(), String> {
         self.0
             .lock()
             .map_err(|err| err.to_string())?
-            .resize(portable_pty::PtySize {
-                cols: size.cols,
-                rows: size.rows,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
+            .resize(pty_size(size))
             .map_err(|e| format!("Failed to resize the terminal: {}", e))
     }
 }

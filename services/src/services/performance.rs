@@ -138,12 +138,15 @@ pub(crate) fn apply_saved(app_handle: &AppCtx, process_id: Option<u32>) {
     let Some(process_id) = process_id else {
         return;
     };
-    let settings = current(app_handle);
-    let os = crate::os::of(app_handle);
-    if !settings.limits(os.cpus().len()) {
-        return;
+    if let Some(settings) = saved_limits(app_handle) {
+        crate::os::of(app_handle).limit_started(process_id, settings);
     }
-    os.limit_started(process_id, settings);
+}
+
+/// The limits in Settings, when they limit anything on this computer.
+pub(crate) fn saved_limits(app_handle: &AppCtx) -> Option<ScriptPerformance> {
+    let settings = current(app_handle);
+    settings.limits(crate::os::of(app_handle).cpus().len()).then_some(settings)
 }
 
 /// Limits a script that has just started on this computer (`Os::limit_started`), and looks again a little later.

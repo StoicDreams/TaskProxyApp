@@ -19,7 +19,7 @@ pub fn shell_note(shell: &str) -> &'static str {
     match shell {
         "proxy" => "Scripts run with Proxy Terminal, built into Task Proxy, and with PowerShell only when Proxy Terminal can't translate them (when it's installed).",
         "pwsh" => "Scripts always run with PowerShell, which needs installing.",
-        _ => "Scripts run with PowerShell when it's installed, and otherwise with Proxy Terminal, built into Task Proxy, which runs the PowerShell it can translate.",
+        _ => "Scripts run with PowerShell when it's installed, and otherwise with Proxy Terminal, built into Task Proxy, which runs the PowerShell it can translate. On Windows, Windows PowerShell runs the rest.",
     }
 }
 const PRIORITIES: [(&str, &str); 3] = [("normal", "Normal"), ("low", "Low"), ("lowest", "Lowest")];

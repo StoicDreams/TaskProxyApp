@@ -60,13 +60,9 @@ impl Session {
     /// named in the handshake, and what each runs as, are returned.
     pub(super) async fn start(provider: &StoredProvider, model: &str, folder: Option<&Path>, resume: Option<&str>, limit: Duration) -> Result<(Self, Vec<(String, String)>), String> {
         let os = provider.reach.os();
-        let looking = os.clone();
-        let (installed, pwsh) = task::spawn_blocking(move || crate::services::terminal_controller::resolve_pwsh(looking.as_ref())).await.map_err(|err| err.to_string())?;
-        if !installed {
-            return Err(String::from("PowerShell is needed to run an AI command, and it isn't installed."));
-        }
-        let mut spec = crate::os::Spec::new(pwsh)
-            .args(["-NoProfile".to_string(), "-NonInteractive".to_string(), "-Command".to_string(), command_line(&chat_command(&provider.command, resume))])
+        let (looking, line) = (os.clone(), command_line(&chat_command(&provider.command, resume)));
+        let spec = task::spawn_blocking(move || crate::services::script_shell::command(looking.as_ref(), &line)).await.map_err(|err| err.to_string())??;
+        let mut spec = spec
             .env(MODEL_VARIABLE, model)
             .piped_in()
             .piped_out()

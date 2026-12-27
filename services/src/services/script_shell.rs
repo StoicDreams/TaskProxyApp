@@ -1,8 +1,8 @@
 //! Which shell runs a PowerShell script or page block: PowerShell (`pwsh`), or Proxy Terminal (the `proxsh`
-//! crate, built into Task Proxy's own program and started as it with `--proxy-terminal`), which runs the PowerShell
-//! it can translate. The choice is app data (`app-script-shell`, set in Settings): Automatic (PowerShell when it's
+//! crate, which runs inside Task Proxy, asked for as its own program with `--proxy-terminal`: `os::proxy`), which runs
+//! the PowerShell it can translate. The choice is app data (`app-script-shell`, set in Settings): Automatic (PowerShell when it's
 //! installed, else Proxy Terminal), Proxy Terminal (which says what it can't translate and runs that with PowerShell), or
-//! PowerShell.
+//! PowerShell. Where only Windows PowerShell is there, it runs what Proxy Terminal can't.
 
 use crate::prelude::*;
 use std::collections::HashSet;
@@ -49,6 +49,7 @@ impl Runner {
     /// The name Terminals shows for it (`RunInfo::shell`).
     pub(crate) fn name(&self) -> &'static str {
         match self {
+            Runner::Pwsh(program) if crate::os::is_windows_powershell(program) => "Windows PowerShell",
             Runner::Pwsh(_) => "PowerShell",
             Runner::Proxy(_) => "Proxy Terminal",
         }
@@ -78,6 +79,12 @@ pub(crate) fn choose(choice: Choice, pwsh: Option<String>, own: Option<String>, 
         (Some(_), Err(why)) => Err(why),
     };
     match (choice, pwsh) {
+        // (Windows PowerShell is older than the PowerShell scripts are written for: Proxy Terminal runs them as
+        // PowerShell does, and Windows PowerShell only what it can't)
+        (Choice::Auto | Choice::Proxy, Some(older)) if crate::os::is_windows_powershell(&older) => match own {
+            Some(own) if translates().is_ok() => Ok(Runner::Proxy(own)),
+            _ => Ok(Runner::Pwsh(older)),
+        },
         (Choice::Pwsh, Some(pwsh)) | (Choice::Auto, Some(pwsh)) => Ok(Runner::Pwsh(pwsh)),
         (Choice::Pwsh, None) => Err("PowerShell is not installed on this system, and Settings says to run scripts with it.".into()),
         // (Proxy Terminal runs what it can't translate with PowerShell itself, saying in the terminal what it can't:
@@ -86,6 +93,19 @@ pub(crate) fn choose(choice: Choice, pwsh: Option<String>, own: Option<String>, 
         (Choice::Auto | Choice::Proxy, None) => proxy(own, translates())
             .map_err(|why| format!("PowerShell isn't installed, and Proxy Terminal can't run this script: {why}")),
     }
+}
+
+/// Runs `text`, a line or more of PowerShell that Task Proxy runs itself with its output read (an AI provider's
+/// command, a test framework's list): with PowerShell when it's installed, and otherwise in Proxy Terminal, so none of
+/// it needs PowerShell. Looking for PowerShell starts programs, so this waits.
+pub(crate) fn command(os: &dyn crate::os::Os, text: &str) -> Result<crate::os::Spec, String> {
+    let translates = || proxsh::translate::powershell(text).map(drop).map_err(|refused| refused.to_string());
+    let runner = choose(Choice::Auto, os.find_pwsh(), os.own_program(), translates)?;
+    let mut spec = crate::os::Spec::new(runner.program());
+    if matches!(runner, Runner::Proxy(_)) {
+        spec = spec.arg(PROXY_TERMINAL_ARG);
+    }
+    Ok(spec.args(["-NoProfile", "-NonInteractive", "-Command", text]))
 }
 
 /// What runs a script written in Proxy Terminal's own language: Proxy Terminal, whatever Settings chose, as Task
@@ -170,6 +190,35 @@ mod tests {
         assert_eq!(choose(Choice::Auto, None, own(), ok), Ok(Runner::Proxy("/opt/taskproxy".into())));
         let refused = choose(Choice::Auto, None, own(), untranslatable).unwrap_err();
         assert_eq!(refused, "PowerShell isn't installed, and Proxy Terminal can't run this script: line 1: the cmdlet Get-AzVM isn't translated");
+    }
+
+    /// What Task Proxy runs itself needs no PowerShell: it runs in Proxy Terminal without it, with the same arguments
+    /// (2026-12-27: AI commands and listing tests asked for PowerShell to be installed).
+    #[test]
+    fn a_command_runs_in_proxy_terminal_without_powershell() {
+        let os = crate::os::Played::new();
+        let spec = command(&os, "& npx vitest list --json").unwrap();
+        assert_eq!(spec.program, crate::os::played::OWN_PROGRAM);
+        assert_eq!(spec.args, [PROXY_TERMINAL_ARG, "-NoProfile", "-NonInteractive", "-Command", "& npx vitest list --json"]);
+        assert!(command(&os, "Get-AzVM").unwrap_err().contains("Get-AzVM"));
+        os.pwsh(|_| 0);
+        let spec = command(&os, "Get-AzVM").unwrap();
+        assert_eq!((spec.program.as_str(), spec.args.len()), ("pwsh", 4));
+    }
+
+    /// Where Windows has only its own PowerShell, Proxy Terminal runs what it can translate and Windows PowerShell the
+    /// rest, so every script still runs without `pwsh` (2026-12-27).
+    #[test]
+    fn with_only_windows_powershell_proxy_terminal_runs_what_it_can() {
+        let older = || Some(String::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
+        let own = || Some(String::from("tp"));
+        for choice in [Choice::Auto, Choice::Proxy] {
+            assert_eq!(choose(choice, older(), own(), ok), Ok(Runner::Proxy("tp".into())));
+            assert_eq!(choose(choice, older(), own(), untranslatable), Ok(Runner::Pwsh(older().unwrap())));
+            assert_eq!(choose(choice, older(), None, ok), Ok(Runner::Pwsh(older().unwrap())), "no Proxy Terminal there");
+        }
+        assert_eq!(choose(Choice::Pwsh, older(), own(), || panic!("not asked")), Ok(Runner::Pwsh(older().unwrap())));
+        assert_eq!(Runner::Pwsh(older().unwrap()).name(), "Windows PowerShell");
     }
 
     /// With PowerShell installed, Proxy Terminal is started whether or not it can translate the script: it says what it

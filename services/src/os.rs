@@ -11,6 +11,7 @@
 #[cfg(any(test, feature = "test-support"))]
 pub mod played;
 pub mod pipe;
+mod proxy;
 mod real;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -70,6 +71,9 @@ pub struct Spec {
     pub end_on_drop: bool,
     /// Windows: in a console window of its own, rather than none.
     pub new_console: bool,
+    /// The limits the programs a script run by Proxy Terminal starts are given (`proxy`): it has no process of its own
+    /// to limit.
+    pub limits: Option<ScriptPerformance>,
 }
 
 impl Spec {
@@ -145,6 +149,11 @@ impl Spec {
 
     pub fn end_on_drop(mut self) -> Self {
         self.end_on_drop = true;
+        self
+    }
+
+    pub fn limits(mut self, limits: Option<ScriptPerformance>) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -433,7 +442,8 @@ pub trait Os: Send + Sync + 'static {
     fn host_env(&self) -> Vec<(String, Option<String>)>;
     /// The computer's network name.
     fn host_name(&self) -> Option<String>;
-    /// Task Proxy's own program, which runs Proxy Terminal when started with `--proxy-terminal`.
+    /// Task Proxy's own program. Asked for with `--proxy-terminal` first, it isn't started: Proxy Terminal runs inside
+    /// Task Proxy (`proxy`), but for a script in a terminal window of its own.
     fn own_program(&self) -> Option<String>;
     /// What Linux this is (`/etc/os-release`), for install steps by distribution; None elsewhere.
     fn os_release(&self) -> Option<String>;
@@ -577,7 +587,7 @@ pub trait Os: Send + Sync + 'static {
 
     /// PowerShell's program, when it's installed (`look_for_pwsh`).
     fn find_pwsh(&self) -> Option<String> {
-        look_for_pwsh(|spec| self.run(spec, Some(PWSH_CHECK)).is_ok())
+        look_for_pwsh(cfg!(windows), |name| self.var(name), |spec| self.run(spec, Some(PWSH_CHECK)).is_ok())
     }
 }
 
@@ -610,22 +620,32 @@ fn read_pipe(pipe: &mut dyn Read, into: &std::sync::Mutex<Vec<u8>>, most: usize)
 }
 
 /// PowerShell's program, when `starts` can start it: `pwsh` on the PATH, else where installers put it, else Windows
-/// PowerShell.
-pub(crate) fn look_for_pwsh(starts: impl Fn(&Spec) -> bool) -> Option<String> {
-    let mut candidates = vec!["pwsh"];
-    if !cfg!(windows) {
-        candidates.extend([
-            "/opt/homebrew/bin/pwsh",
-            "/usr/local/bin/pwsh",
-            "/usr/bin/pwsh",
-            "/snap/bin/pwsh",
-        ]);
+/// PowerShell (`is_windows_powershell`), by the folder Windows keeps it in, or on the PATH. `var` reads Task Proxy's own
+/// environment.
+pub(crate) fn look_for_pwsh(windows: bool, var: impl Fn(&str) -> Option<String>, starts: impl Fn(&Spec) -> bool) -> Option<String> {
+    let under = |name: &str, path: &str| var(name).filter(|folder| !folder.is_empty()).map(|folder| format!("{}{path}", folder.trim_end_matches('\\')));
+    let mut newer = vec![String::from("pwsh")];
+    let mut older = Vec::new();
+    if windows {
+        newer.extend(under("ProgramFiles", r"\PowerShell\7\pwsh.exe"));
+        older.extend(under("SystemRoot", r"\System32\WindowsPowerShell\v1.0\powershell.exe"));
+    } else {
+        newer.extend(["/opt/homebrew/bin/pwsh", "/usr/local/bin/pwsh", "/usr/bin/pwsh", "/snap/bin/pwsh"].map(String::from));
     }
-    candidates.push("powershell");
-    candidates
+    older.push(String::from("powershell"));
+    newer
         .into_iter()
-        .find(|program| starts(&Spec::new(*program).arg("-v")))
-        .map(String::from)
+        .find(|program| starts(&Spec::new(program).arg("-v")))
+        // (Windows PowerShell has no `-v` to print its version with)
+        .or_else(|| older.into_iter().find(|program| starts(&Spec::new(program).args(["-NoProfile", "-NonInteractive", "-Command", "exit"]))))
+}
+
+/// Whether `program` is Windows PowerShell (5.1), which comes with Windows, rather than PowerShell (`pwsh`): it reads a
+/// script without a byte order mark in the computer's old code page, and doesn't have what later versions added
+/// (`&&`, `? :`, `$IsWindows`).
+pub(crate) fn is_windows_powershell(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
+    matches!(name.as_str(), "powershell" | "powershell.exe")
 }
 
 /// How long `pwsh -v` may take when looking for PowerShell.
@@ -758,6 +778,26 @@ pub(crate) fn keep_git_to_its_repos() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows without `pwsh` on the PATH still finds it where its installer puts it, and else Windows PowerShell in its
+    /// own folder, whatever the PATH holds (2026-12-27: a computer without `pwsh` couldn't run a script).
+    #[test]
+    fn windows_finds_powershell_where_its_installed_else_its_own() {
+        let var = |name: &str| match name {
+            "ProgramFiles" => Some(String::from(r"C:\Program Files")),
+            "SystemRoot" => Some(String::from(r"C:\Windows\")),
+            _ => None,
+        };
+        let look = |there: &[&str]| look_for_pwsh(true, var, |spec| there.contains(&spec.program.as_str()));
+        let (newer, older) = (r"C:\Program Files\PowerShell\7\pwsh.exe", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        assert_eq!(look(&["pwsh", newer, older]).as_deref(), Some("pwsh"));
+        assert_eq!(look(&[newer, older, "powershell"]).as_deref(), Some(newer));
+        assert_eq!(look(&[older, "powershell"]).as_deref(), Some(older));
+        assert_eq!(look(&["powershell"]).as_deref(), Some("powershell"));
+        assert_eq!(look(&[]), None);
+        assert!(is_windows_powershell(older) && is_windows_powershell("powershell") && is_windows_powershell("PowerShell.EXE"));
+        assert!(!is_windows_powershell(newer) && !is_windows_powershell("/usr/bin/pwsh"));
+    }
 
     /// Git gives up on a server that stops answering: its waits are limited once the app has set them.
     #[test]

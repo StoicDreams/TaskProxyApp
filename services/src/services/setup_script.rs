@@ -20,7 +20,8 @@ pub const PROXSH_PATH: &str = "Setup.proxsh";
 
 /// The systems the script installs on, as its branches test them, each with its install steps' keys.
 const BRANCHES: &[(&str, &str, &[&str])] = &[
-    ("$IsWindows", "windows", &["windows", "any"]),
+    // (Not `$IsWindows`: Windows PowerShell doesn't have it, so a computer with only that got no step)
+    ("$env:OS -eq 'Windows_NT'", "windows", &["windows", "any"]),
     ("$IsMacOS", "macos", &["macos", "any"]),
     ("(Test-Program 'apt-get')", "linux", &["linux-apt", "linux", "any"]),
     ("(Test-Program 'dnf')", "linux", &["linux-dnf", "linux", "any"]),
@@ -152,7 +153,7 @@ fn requirement_part(r: &Requirement) -> String {
             let line = format!("{program} {}", args.iter().map(|a| word(a)).collect::<Vec<_>>().join(" "));
             // (PowerShell's own version through the system's shell: Proxy Terminal never starts pwsh but for a script)
             let call = if command.eq_ignore_ascii_case("pwsh") {
-                format!("$(if ($IsWindows) {{ cmd /c {q} }} else {{ sh -c {q} }})", q = quoted(line.trim()))
+                format!("$(if ($env:OS -eq 'Windows_NT') {{ cmd /c {q} }} else {{ sh -c {q} }})", q = quoted(line.trim()))
             } else {
                 line
             };
@@ -348,7 +349,7 @@ mod tests {
         assert!(at("if (Test-Program 'node') { $found = Get-Found ((node --version 2>&1) -join ' ') }") < at("if (Test-Fits $found '22.0' '') {"));
         assert!(at("if (Test-Fits $found '22.0' '') {") < at("fnm install 22"));
         assert!(script.contains("if (Test-Fits $found '8.0' '10.0') {"), "a newest major: below the next major");
-        for branch in ["if ($IsWindows) {", "} elseif ($IsMacOS) {", "} elseif ((Test-Program 'apt-get')) {", "} elseif ((Test-Program 'pacman')) {", "} elseif ((Test-Program 'zypper')) {"] {
+        for branch in ["if ($env:OS -eq 'Windows_NT') {", "} elseif ($IsMacOS) {", "} elseif ((Test-Program 'apt-get')) {", "} elseif ((Test-Program 'pacman')) {", "} elseif ((Test-Program 'zypper')) {"] {
             assert!(script.contains(branch), "{branch}\n{script}");
         }
         assert!(script.contains("winget install Microsoft.DotNet.SDK.8") && script.contains("sudo apt-get install -y dotnet-sdk-8.0"));

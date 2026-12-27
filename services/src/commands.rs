@@ -527,7 +527,6 @@ commands! {
     View remote_browsers => crate::remote::service::browser_lists(app, from.browser().map(|by| by.key.as_str()));
     View remote_browser_approve => crate::remote::service::approve_browser(app, &a.get::<String>("key")?, from.browser()).await;
     View remote_browser_remove => crate::remote::service::remove_browser(app, &a.get::<String>("key")?, from.browser()).await;
-    View get_powershell_status => terminal_controller::get_powershell_status(app).await;
     View init_emoji_search => emojis::init_emoji_search(app.clone(), a.get("supportedEmojis")?, app.state()).await;
     View search_emojis => emojis::search_emojis(app.clone(), a.get("query")?, app.state()).await;
     View favorite_candidates => favorites::favorite_candidates(app.state(), a.get("page")?).await;
@@ -835,7 +834,6 @@ commands! {
     // Saves to a file chosen in the desktop's own save dialog. A remote browser saves exports itself.
     Desktop export_save => page_export::export_save(app.clone(), a.bytes(), &a.headers).await;
     Desktop export_copy_file => page_export::export_copy_file(app.clone(), a.bytes(), &a.headers).await;
-    Desktop auto_install_powershell => terminal_controller::auto_install_powershell(app).await;
     Desktop check_update => updates::check_update(app.clone()).await;
     Desktop install_update => updates::install_update(app.clone()).await;
     Desktop send_feedback => myfi::send_feedback(a.get("message")?).await;

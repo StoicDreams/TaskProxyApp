@@ -294,7 +294,7 @@ mod tests {
             call.print("[]");
             0
         });
-        let lister = Lister { os: &played, pwsh: String::from("pwsh"), root: dir.path(), env: &[], solutions: &[] };
+        let lister = Lister { os: &played, root: dir.path(), env: &[], solutions: &[] };
         let said = list(&lister).unwrap_err();
         assert!(said.contains("Discovery in /repo/tests/Broken.Tests.ps1 failed"), "{said}");
     }

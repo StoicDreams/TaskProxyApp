@@ -468,10 +468,6 @@ enum Incoming {
     /// A script saved as a new file: its path, and its hash.
     SavedAs(String, String),
     Failed(String),
-    /// Whether PowerShell is installed, as the services found it (`get_powershell_status`).
-    PowerShell(Result<Value, String>),
-    /// What installing PowerShell said.
-    Installed(Result<String, String>),
     /// A run refused until the project is trusted to run its scripts.
     NeedsTrust(RunRequest),
     /// The run was refused in a protected environment: asked, then sent again confirmed.
@@ -577,14 +573,6 @@ pub struct Terminals {
     pub(crate) pending_select: Option<(Option<String>, String)>,
     /// Commands sent and not answered yet.
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
-    /// PowerShell as the services found it (`{installed, instructions, canAutoInstall}`), or why they couldn't tell;
-    /// None until they answer.
-    pub powershell: Option<Result<Value, String>>,
-    /// Installing PowerShell, and what it last said.
-    pub installing: bool,
-    pub install_note: Option<(String, &'static str)>,
-    /// The note that scripts run with Proxy Terminal without PowerShell, closed for this session
-    pub proxy_note_closed: bool,
     /// A run waiting for the project to be trusted to run its scripts.
     pub ask_trust: Option<RunRequest>,
     /// A run waiting for the protected environment's question.
@@ -690,10 +678,6 @@ impl Terminals {
             kept_read: false,
             pending_select: None,
             in_flight: Arc::default(),
-            powershell: None,
-            installing: false,
-            install_note: None,
-            proxy_note_closed: false,
             ask_trust: None,
             confirm: crate::protect::Confirm::default(),
             ai: terminals_ai::AiState::default(),
@@ -799,7 +783,6 @@ impl Terminals {
             Err(err) => Some(Incoming::RunsUnread(Some(err))),
         });
         self.refresh_scripts();
-        self.call("get_powershell_status", json!({}), |result| Some(Incoming::PowerShell(result)));
     }
 
     fn refresh_scripts(&self) {
@@ -1077,17 +1060,6 @@ impl Terminals {
                 self.refresh_scripts();
             }
             Incoming::Failed(err) => self.problem = Some(err),
-            Incoming::PowerShell(status) => self.powershell = Some(status),
-            Incoming::Installed(result) => {
-                self.installing = false;
-                match result {
-                    Ok(note) => {
-                        self.install_note = Some((note, "success"));
-                        self.call("get_powershell_status", json!({}), |result| Some(Incoming::PowerShell(result)));
-                    }
-                    Err(err) => self.install_note = Some((err, "danger")),
-                }
-            }
             Incoming::NeedsTrust(request) => self.ask_trust = Some(request),
             Incoming::Protected(request, env) => self.confirm.pending = Some((request, env)),
             Incoming::AiModels(result) => self.ai_models_read(result),
@@ -1484,13 +1456,6 @@ impl Terminals {
             self.confirm = crate::protect::Confirm::default();
         }
         self.header_ui(ui);
-        // PowerShell isn't there: scripts run with Proxy Terminal, and how to install PowerShell for the rest
-        if let Some(status) = self.powershell.clone() {
-            let installed = status.as_ref().is_ok_and(|s| s["installed"].as_bool().unwrap_or(false));
-            if !installed && !self.proxy_note_closed {
-                self.install_ui(ui, status.ok());
-            }
-        }
         if let Some(problem) = self.problem.clone()
             && crate::widgets::alert(ui, &problem, "danger", true)
         {
@@ -1603,39 +1568,6 @@ impl Terminals {
         if !self.shown[at] {
             set_shown(&mut self.shown, at, true);
             self.keep(FILTER_KEY, shown_value(&self.shown));
-        }
-    }
-
-    /// Without PowerShell: that scripts run with Proxy Terminal (closed for the session), how to install PowerShell
-    /// (the services' instructions), and Install PowerShell where it can be installed from here.
-    fn install_ui(&mut self, ui: &mut Ui, status: Option<Value>) {
-        ui.add_space(PADDING);
-        let said = "PowerShell isn't installed, so scripts run with Proxy Terminal, built into Task Proxy: it runs the PowerShell it can translate and says what it can't. Install PowerShell to run the rest.";
-        if crate::widgets::alert(ui, said, "info", true) {
-            self.proxy_note_closed = true;
-            return;
-        }
-        let Some(status) = status else { return };
-        if let Some(text) = status["instructions"].as_str() {
-            // (By the app's one markdown renderer: its install commands as code blocks with Copy)
-            let reading = crate::webui_md::Reading { joined: true, ..crate::webui_md::Reading::WEB };
-            crate::webui_md::markdown_read_ui(ui, text, reading);
-        }
-        if status["canAutoInstall"].as_bool().unwrap_or(false) {
-            ui.add_space(PADDING * 2.0);
-            let label = if self.installing { "Installing PowerShell..." } else { "Install PowerShell" };
-            if ui.add_enabled(!self.installing, |ui| crate::widgets::button(ui, label, "success")).clicked() {
-                self.installing = true;
-                self.install_note = None;
-                self.call("auto_install_powershell", json!({}), |result| {
-                    Some(Incoming::Installed(result.map(|note| note.as_str().unwrap_or("PowerShell is installed.").to_string())))
-                });
-            }
-        }
-        if let Some((note, variant)) = self.install_note.clone()
-            && crate::widgets::alert(ui, &note, variant, true)
-        {
-            self.install_note = None;
         }
     }
 
@@ -3102,21 +3034,6 @@ mod tests {
         let confirmed: Vec<Value> = sent.lock().unwrap().iter().map(|a| a["confirmed"].clone()).collect();
         assert_eq!(confirmed, [json!(false), json!(true)], "refused, then sent confirmed");
         assert_eq!(terminals.borrow().runner.note.as_ref().map(|(n, _)| n.as_str()), Some("Script started on Studio."));
-    }
-
-    /// Without PowerShell, the scripts are still there (Proxy Terminal runs them), with a note saying so and how to
-    /// install PowerShell, which closes for the session.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn without_powershell_scripts_run_with_proxy_terminal_and_it_says_how_to_install_powershell() {
-        let (terminals, mut panel, _dir) = panel(Vec::new(), 800.0);
-        terminals.borrow_mut().receive(Incoming::PowerShell(Ok(json!({ "installed": false, "instructions": "Install it with your package manager.", "canAutoInstall": true }))));
-        panel.steps(2);
-        assert!(panel.query(Role::Button, "Install PowerShell").is_some());
-        assert!(panel.query(Role::ComboBox, "Script").is_some());
-        assert!(panel.all(Role::Label).iter().any(|l| l.label.contains("scripts run with Proxy Terminal")));
-        panel.click(Role::Button, "Close").steps(2);
-        assert!(panel.query(Role::Button, "Install PowerShell").is_none());
-        assert!(terminals.borrow().proxy_note_closed);
     }
 
     /// A run says what ran it, once it has started.

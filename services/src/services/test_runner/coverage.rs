@@ -389,7 +389,7 @@ fn python(root: &Path) -> String {
 }
 
 /// Whether `framework`'s coverage can be collected in the project `lister` lists in (checking for a program runs
-/// PowerShell).
+/// a command).
 pub fn tool_for(lister: &Lister, framework: Framework) -> Tool {
     let root = lister.root;
     match framework {
@@ -882,7 +882,7 @@ mod tests {
             }
             0
         });
-        let lister = Lister { os: &played, pwsh: String::from("pwsh"), root, env: &[], solutions: &[] };
+        let lister = Lister { os: &played, root, env: &[], solutions: &[] };
         assert!(matches!(tool_for(&lister, Framework::Cargo), Tool::Missing { install, .. } if install.contains("cargo install cargo-llvm-cov")));
         installed.store(true, Ordering::SeqCst);
         assert_eq!(tool_for(&lister, Framework::Cargo), Tool::Ready);

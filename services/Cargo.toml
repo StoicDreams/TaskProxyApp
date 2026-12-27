@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy"
-version = "0.4.44"
+version = "0.4.45"
 description = "Stoic Dreams Task Proxy"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",
@@ -78,6 +78,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 fabric_highlight = { version = "0.1", features = ["classes"] }
 fabric_syntax = "0.1"
 trash = "5.4"
+alacritty_terminal = "0.26"
+unicode-width = "0.2"
 notify = { version = "9.0.0", default-features = false, features = ["macos_fsevent"] }
 http = "1"
 open = "5.4"
@@ -90,4 +92,4 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }

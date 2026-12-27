@@ -437,6 +437,21 @@ pub use taskproxy::common::thousands as grouped;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every setup step runs in Proxy Terminal, inside Task Proxy, so setting up an AI provider needs no PowerShell.
+    #[test]
+    fn every_steps_command_runs_without_powershell() {
+        for preset in PRESETS {
+            for step in preset.steps {
+                for windows in [true, false] {
+                    let Some(command) = step.command(windows, None) else { continue };
+                    if let Err(refused) = taskproxy::proxsh::translate::powershell(&command) {
+                        panic!("{}, windows {windows}: {refused}\n{command}", preset.key);
+                    }
+                }
+            }
+        }
+    }
     use serde_json::json;
 
     #[test]

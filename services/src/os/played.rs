@@ -930,7 +930,9 @@ impl Os for Played {
             return Err(String::from("Failed to open a terminal: the played computer has none."));
         }
         let mut spec = spec.clone();
-        spec.start_env = StartEnv::Own;
+        if spec.start_env != StartEnv::Empty {
+            spec.start_env = StartEnv::Own;
+        }
         let launched = self
             .launch(&spec, Some(size))
             .map_err(|err| format!("Failed to start in a terminal: {}", err))?;

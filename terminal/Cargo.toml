@@ -1,0 +1,16 @@
+# Proxy Terminal as a console program for Windows, installed beside Task Proxy, which starts it to run scripts. Task
+# Proxy itself is a window program there, and Windows gives a window program no console: run by it, a script in a
+# terminal printed nothing and read nothing. Elsewhere Task Proxy runs Proxy Terminal as its own program, and this isn't
+# shipped.
+[package]
+name = "taskproxy-terminal"
+version = "0.1.0"
+description = "Stoic Dreams Task Proxy's Proxy Terminal"
+authors = ["Stoic Dreams <support@stoicdreams.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://www.github.com/StoicDreams/TaskProxyApp"
+edition = "2024"
+publish = false
+
+[dependencies]
+proxsh = "0.1"
