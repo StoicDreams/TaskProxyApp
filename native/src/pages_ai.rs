@@ -233,8 +233,9 @@ impl Pages {
             let name = current.as_ref().map(|m| m.label.clone()).unwrap_or_default();
             // Asked in a dialog: Cancel at the left, the action at the right
             let mut open = true;
+            let project = crate::trust::project_name(&self.app);
             let answer = crate::layout::DialogForm::new("Trust This Project?", &[crate::widgets::Action::new("Trust Project & Continue", "primary")]).width(520.0).show(ui, &mut open, |ui| {
-                ui.wrapped_label(&format!("{name} runs as a command in this project's folder, where the project's own files, such as its settings for that tool, can change what it does, with everything your user account can do. Only continue if you trust this project."));
+                ui.wrapped_label(&format!("{name} runs as a command in {project}'s folder, where the project's own files, such as its settings for that tool, can change what it does, with everything your user account can do. Only continue if you trust {project}."));
             });
             if answer.cancelled {
                 self.ai.trust = None;

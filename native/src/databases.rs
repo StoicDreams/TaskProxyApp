@@ -2,7 +2,7 @@
 //! `databases`), each a card with where it is in each environment, Edit and Test (its tables listed). A connection is
 //! made, changed and deleted in a dialog from choices: its kind, the project's environments, its saved servers' hosts, its SQLite files,
 //! and the variables that can hold its password (never typed here). Pages run queries on them with `taskproxy-query`
-//! blocks (`page_queries.rs`).
+//! blocks (`page_queries.rs`). A new one can start as another project's, its passwords' values copied with it.
 
 use fabric_ui::Ui;
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
-use taskproxy::services::databases::{Connection, DATABASES_FILE, Databases, KINDS, Place};
+use taskproxy::services::databases::{Connection, DATABASES_FILE, Databases, KINDS, OtherConnection, Others, PasswordHere, Place};
 
 enum Incoming {
     /// The connections read, with their file's hash, for the project asked in.
@@ -23,6 +23,70 @@ enum Incoming {
     Hosts(Option<String>, Vec<String>),
     /// A connection tested, in the project it was asked in: its id, and its tables or why not.
     Tested(Option<String>, String, Result<Value, String>),
+    /// The other projects' connections, for the project it was asked in.
+    Others(Option<String>, Result<Others, String>),
+    /// An imported connection's passwords copied, in the project it was asked in: the variables and the project
+    /// they came from, as said.
+    Copied(Option<String>, String, Result<Value, String>),
+}
+
+/// The passwords to copy once an imported connection is saved: the project they're in, and its name.
+#[derive(Clone, Debug, PartialEq)]
+struct Copying {
+    path: String,
+    from: String,
+    names: Vec<String>,
+    /// The connection is one place for every environment here.
+    everywhere: bool,
+}
+
+/// What a new connection was imported from.
+#[derive(Clone, Debug)]
+pub struct Imported {
+    other: OtherConnection,
+    /// What didn't match this project's environments.
+    fit: Option<String>,
+    /// Every environment here was given the same place.
+    same: bool,
+    /// Its passwords this project has no value for are copied too.
+    copy: bool,
+}
+
+impl Imported {
+    /// The password variables `connection` still names that stand as `stands` here.
+    fn passwords(&self, connection: &Connection, stands: PasswordHere) -> Vec<String> {
+        let named = |name: &str| connection.environments.values().any(|p| p.password == name);
+        self.other.passwords.iter().filter(|(name, how)| **how == stands && named(name)).map(|(name, _)| name.clone()).collect()
+    }
+}
+
+/// `other`'s connection as this project would have it: a new one, each of this project's `environments` with the
+/// place of the same name there (one not there left to fill in, never guessed, as another's place could be the wrong
+/// database). With none of them there, each gets the place in use there. What to check is said.
+fn fitted(other: &OtherConnection, environments: &[String]) -> (Connection, Option<String>, bool) {
+    let mut connection = Connection { id: String::new(), ..other.connection.clone() };
+    if connection.environments.contains_key(EVERY) {
+        return (connection, None, false);
+    }
+    let there = |env: &str| other.connection.environments.iter().find(|(name, _)| name.eq_ignore_ascii_case(env)).map(|(_, place)| place.clone());
+    let missing: Vec<&str> = environments.iter().filter(|env| there(env).is_none()).map(String::as_str).collect();
+    if missing.len() == environments.len() {
+        let used = there(&other.active).map(|place| (other.active.clone(), place)).or_else(|| other.connection.environments.iter().next().map(|(env, place)| (env.clone(), place.clone())));
+        let (env, place) = used.unwrap_or_default();
+        connection.environments = environments.iter().map(|name| (name.clone(), place.clone())).collect();
+        return (connection, Some(format!("{} has none of this project's environments, so {} filled with its {env} place. Check it before saving.", other.project, if environments.len() == 1 { format!("{} is", environments[0]) } else { String::from("each is") })), true);
+    }
+    connection.environments = environments.iter().map(|env| (env.clone(), there(env).unwrap_or_default())).collect();
+    let note = (!missing.is_empty()).then(|| format!("{} has no place in {}: fill it in below.", other.project, missing.join(", ")));
+    (connection, note, false)
+}
+
+/// An other project's connection as the import list names it.
+fn other_text(other: &OtherConnection) -> String {
+    let c = &other.connection;
+    let place = c.environments.get(&other.active).or_else(|| c.environments.values().next());
+    let at = place.map(|p| format!(", {}", place_text(&c.kind, p))).unwrap_or_default();
+    format!("{}: {} ({}{at})", other.project, c.name, kind_name(&c.kind))
 }
 
 impl Editing {
@@ -48,6 +112,82 @@ pub struct Editing {
     pub ports: BTreeMap<String, String>,
     /// Why the last save failed, shown above the dialog's buttons.
     pub error: Option<String>,
+    /// The other project's connection a new one was filled from.
+    pub imported: Option<Imported>,
+}
+
+/// Ports as typed, for a connection's places.
+fn ports_of(connection: &Connection) -> BTreeMap<String, String> {
+    connection.environments.iter().map(|(env, p)| (env.clone(), p.port.map(|p| p.to_string()).unwrap_or_default())).collect()
+}
+
+/// A new connection, before anything is chosen.
+fn blank() -> Connection {
+    Connection { kind: String::from("postgres"), environments: BTreeMap::from([(String::from(EVERY), Place::default())]), ..Connection::default() }
+}
+
+impl Editing {
+    /// Fills a new connection from another project's, or empties it for None. A name typed here stays.
+    fn import(&mut self, other: Option<&OtherConnection>, environments: &[String]) {
+        let typed = self.connection.name.trim();
+        let kept = (!typed.is_empty() && self.imported.as_ref().is_none_or(|i| i.other.connection.name != typed)).then(|| self.connection.name.clone());
+        (self.connection, self.imported) = match other {
+            Some(other) => {
+                let (connection, fit, same) = fitted(other, environments);
+                (connection, Some(Imported { other: other.clone(), fit, same, copy: true }))
+            }
+            None => (blank(), None),
+        };
+        if let Some(name) = kept {
+            self.connection.name = name;
+        }
+        self.ports = ports_of(&self.connection);
+        self.error = None;
+    }
+
+    /// The other projects' connections to start a new one from, and what to know about the one chosen.
+    fn import_ui(&mut self, ui: &mut Ui, others: &Others, environments: &[String]) {
+        if others.connections.is_empty() && others.unread.is_empty() {
+            return;
+        }
+        if !others.connections.is_empty() {
+            let mut labels = vec![String::from("None, start empty")];
+            labels.extend(others.connections.iter().map(other_text));
+            let shown: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let chosen = self.imported.as_ref().and_then(|i| others.connections.iter().position(|o| o.path == i.other.path && o.connection.id == i.other.connection.id));
+            let mut at = chosen.map_or(0, |i| i + 1);
+            if ui.combo("Import from another project", &mut at, &shown).changed() {
+                self.import(at.checked_sub(1).and_then(|i| others.connections.get(i)), environments);
+            }
+        }
+        if !others.unread.is_empty() {
+            ui.small(&format!("The connections of {} couldn't be read.", others.unread.join(", ")));
+        }
+        let Some(imported) = &mut self.imported else { return };
+        let from = imported.other.project.clone();
+        if let Some(fit) = &imported.fit {
+            crate::widgets::alert(ui, fit, "warning", false);
+        }
+        let differs = imported.passwords(&self.connection, PasswordHere::Differs);
+        if !differs.is_empty() {
+            crate::widgets::alert(ui, &format!("{} has another value in this project than in {from}. The connection uses this project's: choose another variable under Password from if that isn't its password.", differs.join(", ")), "warning", false);
+        }
+        let unset = imported.passwords(&self.connection, PasswordHere::Unset);
+        if !unset.is_empty() {
+            ui.small(&format!("{} has no value here or in {from}: set it in Variables.", unset.join(", ")));
+        }
+        let copied = imported.passwords(&self.connection, PasswordHere::CanCopy);
+        if !copied.is_empty() {
+            ui.checkbox(&mut imported.copy, &format!("Copy the value of {} from {from}", copied.join(", ")));
+        }
+    }
+
+    /// The passwords to copy once this is saved.
+    fn copying(&self) -> Option<Copying> {
+        let imported = self.imported.as_ref().filter(|i| i.copy)?;
+        let names = imported.passwords(&self.connection, PasswordHere::CanCopy);
+        (!names.is_empty()).then(|| Copying { path: imported.other.path.clone(), from: imported.other.project.clone(), names, everywhere: imported.same || self.connection.environments.contains_key(EVERY) })
+    }
 }
 
 pub struct DatabasesPage {
@@ -64,6 +204,10 @@ pub struct DatabasesPage {
     deleting: Option<Connection>,
     files: Option<Vec<String>>,
     hosts: Option<Vec<String>>,
+    /// The other projects' connections, read again for each new connection.
+    others: Others,
+    /// Passwords to copy once the save on its way lands.
+    copying: Option<Copying>,
     /// Each connection tested: its tables, or why not.
     pub tested: BTreeMap<String, Result<Value, String>>,
     pub note: Option<(String, &'static str)>,
@@ -116,7 +260,7 @@ pub fn place_text(kind: &str, place: &Place) -> String {
 
 impl DatabasesPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> DatabasesPage {
-        DatabasesPage { app, wake, inbox: Arc::default(), project: None, databases: None, editing: None, saves: crate::save_conflict::Saves::default(), deleting: None, files: None, hosts: None, tested: BTreeMap::new(), note: None }
+        DatabasesPage { app, wake, inbox: Arc::default(), project: None, databases: None, editing: None, saves: crate::save_conflict::Saves::default(), deleting: None, files: None, hosts: None, others: Others::default(), copying: None, tested: BTreeMap::new(), note: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -141,6 +285,7 @@ impl DatabasesPage {
         self.project = project.clone();
         // (A connection asked to be deleted was the other project's: never one of this one's at its place)
         (self.databases, self.editing, self.deleting, self.files, self.hosts) = (None, None, None, None, None);
+        (self.others, self.copying) = (Others::default(), None);
         self.tested.clear();
         // (Its alert was the project before's: alerts stay with the project they're for)
         self.note = None;
@@ -184,11 +329,13 @@ impl DatabasesPage {
                         self.editing = None;
                         self.note = Some((String::from("Connections saved."), "success"));
                         self.read();
+                        self.copy_passwords();
                     }
                     // (Said in the dialog while it's open, with Reload and Save Anyway; else by the page's note)
                     crate::save_conflict::Answered::Conflict => self.note = None,
                     // (Said in the dialog, by Save Connection, while it's open; what the file holds shown again)
                     crate::save_conflict::Answered::Failed(err) => {
+                        self.copying = None;
                         match self.editing.as_mut() {
                             Some(e) => e.error = Some(format!("The connection couldn't be saved: {err}")),
                             None => self.note = Some((format!("The connections couldn't be saved: {err}"), "danger")),
@@ -197,11 +344,25 @@ impl DatabasesPage {
                     }
                 },
                 // (Another project's answers aren't this one's: its files, its servers, or its connection of that id)
-                Incoming::Files(project, _) | Incoming::Hosts(project, _) | Incoming::Tested(project, ..) if project != self.project => {}
+                Incoming::Files(project, _) | Incoming::Hosts(project, _) | Incoming::Tested(project, ..) | Incoming::Others(project, _) | Incoming::Copied(project, ..) if project != self.project => {}
                 Incoming::Files(_, files) => self.files = Some(files),
                 Incoming::Hosts(_, hosts) => self.hosts = Some(hosts),
                 Incoming::Tested(_, id, result) => {
                     self.tested.insert(id, result);
+                }
+                Incoming::Others(_, result) => match result {
+                    Ok(others) => self.others = others,
+                    Err(err) => {
+                        if let Some(e) = self.editing.as_mut() {
+                            e.error = Some(format!("Other projects' connections couldn't be read: {err}"));
+                        }
+                    }
+                },
+                Incoming::Copied(_, what, result) => {
+                    self.note = Some(match result {
+                        Ok(_) => (format!("Connections saved, with the value of {what}."), "success"),
+                        Err(err) => (format!("Connections saved, but the value of {what} couldn't be copied: {err}"), "danger"),
+                    });
                 }
             }
         }
@@ -220,6 +381,15 @@ impl DatabasesPage {
     fn send(&self, (databases, base, force): (Databases, String, bool)) {
         let project = self.project.clone();
         self.call("databases_save", json!({ "databases": databases, "base": base, "force": force }), move |r| Incoming::Saved(project, r.map(|v| v.as_str().unwrap_or_default().to_string())));
+    }
+
+    /// Copies the passwords of the imported connection just saved, by the services: their values never come here.
+    fn copy_passwords(&mut self) {
+        let Some(copying) = self.copying.take() else { return };
+        let Some((id, _)) = taskproxy::shell_view::project_variables(&self.app) else { return };
+        let project = self.project.clone();
+        let what = format!("{} from {}", copying.names.join(", "), copying.from);
+        self.call("databases_copy_passwords", json!({ "id": id, "from": copying.path, "names": copying.names, "everywhere": copying.everywhere, "screen": "native-databases" }), move |r| Incoming::Copied(project, what, r));
     }
 
     /// A save refused as the databases file changed since it was read, by the page's note while no dialog is open:
@@ -359,11 +529,15 @@ impl DatabasesPage {
     fn open_editor(&mut self, at: Option<usize>, databases: &Databases) {
         let connection = match at.and_then(|i| databases.connections.get(i)) {
             Some(c) => c.clone(),
-            None => Connection { kind: String::from("postgres"), environments: BTreeMap::from([(String::from(EVERY), Place::default())]), ..Connection::default() },
+            None => blank(),
         };
-        let ports = connection.environments.iter().map(|(env, p)| (env.clone(), p.port.map(|p| p.to_string()).unwrap_or_default())).collect();
+        let ports = ports_of(&connection);
         let was = at.map(|_| connection.clone());
-        self.editing = Some(Editing { at, was, connection, ports, error: None });
+        self.editing = Some(Editing { at, was, connection, ports, error: None, imported: None });
+        if at.is_none() {
+            let project = self.project.clone();
+            self.call("databases_others", json!({}), move |r| Incoming::Others(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
+        }
         if self.files.is_none() {
             let project = self.project.clone();
             self.call("database_files", json!({}), move |r| Incoming::Files(project, r.ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()));
@@ -385,6 +559,7 @@ impl DatabasesPage {
         let passwords = crate::pickers::password_variables(&self.app);
         let files = self.files.clone().unwrap_or_default();
         let hosts = self.hosts.clone().unwrap_or_default();
+        let others = self.others.clone();
         let mut open = true;
         let port_wrong = e.port_wrong();
         let ready = !e.connection.name.trim().is_empty() && !port_wrong;
@@ -405,6 +580,9 @@ impl DatabasesPage {
             .hint((!ready).then_some(hint))
             .alert(error.as_deref().map(|err| (err, if conflict { "warning" } else { "danger" })))
             .show(ui, &mut open, |ui| {
+                if e.at.is_none() {
+                    e.import_ui(ui, &others, &environments);
+                }
                 crate::widgets::text_field(ui, "Name", &mut e.connection.name, "Orders", false);
                 let mut kind = KINDS.iter().position(|(k, _)| *k == e.connection.kind).unwrap_or(0);
                 let names: Vec<&str> = KINDS.iter().map(|(_, n)| *n).collect();
@@ -490,7 +668,7 @@ impl DatabasesPage {
                         if ui.combo("Password from", &mut at, &shown).changed() {
                             place.password = if at == 0 { String::new() } else { options[at].clone() };
                         }
-                        if passwords.is_empty() {
+                        if passwords.is_empty() && place.password.is_empty() {
                             ui.small("Add a secret variable for the password in Variables, then choose it here.");
                         }
                         let mut tls = match place.tls.as_str() {
@@ -526,7 +704,7 @@ impl DatabasesPage {
             self.saves.ask_reload();
         }
         if self.saves.reload_question(ui, DATABASES_FILE) {
-            self.editing = None;
+            (self.editing, self.copying) = (None, None);
             self.read();
             return;
         }
@@ -537,6 +715,7 @@ impl DatabasesPage {
             }
             let kept = placed(databases, e.was.as_ref(), e.connection.clone());
             e.error = None;
+            self.copying = e.copying();
             if anyway {
                 // (The dialog's change as it is now, over the file as it is now)
                 if let Some(next) = self.saves.save_anyway_with(kept) {
@@ -572,7 +751,7 @@ mod tests {
     #[test]
     fn a_port_typed_wrong_is_not_saved() {
         let place = |port: Option<u16>| Place { host: String::from("db"), port, ..Place::default() };
-        let editing = |kind: &str, typed: &str| Editing { at: None, was: None, connection: Connection { name: String::from("Orders"), kind: kind.into(), environments: BTreeMap::from([(String::from(EVERY), place(typed.parse().ok()))]), ..Connection::default() }, ports: BTreeMap::from([(String::from(EVERY), typed.to_string())]), error: None };
+        let editing = |kind: &str, typed: &str| Editing { at: None, was: None, connection: Connection { name: String::from("Orders"), kind: kind.into(), environments: BTreeMap::from([(String::from(EVERY), place(typed.parse().ok()))]), ..Connection::default() }, ports: BTreeMap::from([(String::from(EVERY), typed.to_string())]), error: None, imported: None };
         assert!(editing("postgres", "70000").port_wrong());
         assert!(editing("postgres", "0").port_wrong());
         assert!(editing("postgres", "54x").port_wrong());
@@ -666,7 +845,7 @@ mod tests {
         let theirs = r#"{ "connections": [{ "id": "orders", "name": "Orders", "kind": "sqlite", "environments": { "*": { "file": "data/orders.db" } } }] }"#;
         let add = |page: &std::rc::Rc<std::cell::RefCell<DatabasesPage>>| {
             let connection = Connection { name: String::from("Shop"), kind: String::from("sqlite"), environments: BTreeMap::from([(String::from(EVERY), Place { file: String::from("data/shop.db"), ..Place::default() })]), ..Connection::default() };
-            page.borrow_mut().editing = Some(Editing { at: None, was: None, connection, ports: BTreeMap::new(), error: None });
+            page.borrow_mut().editing = Some(Editing { at: None, was: None, connection, ports: BTreeMap::new(), error: None, imported: None });
         };
         std::fs::write(&file, theirs).unwrap();
         add(&page);
@@ -779,5 +958,97 @@ mod tests {
         h.get(Role::AlertDialog, "Delete Connection");
         h.click(Role::Button, "Delete").step();
         until(&mut h, "deleted", &|h, _| h.query(Role::Button, "Test Shop").is_none());
+    }
+
+    fn other(environments: &[(&str, &str)]) -> OtherConnection {
+        let place = |host: &str| Place { host: host.into(), port: Some(6543), password: String::from("SHOP_PW"), ..Place::default() };
+        let environments = environments.iter().map(|(env, host)| (env.to_string(), place(host))).collect();
+        OtherConnection {
+            project: String::from("Shop"),
+            path: String::from("/shop"),
+            active: String::from("dev"),
+            connection: Connection { id: String::from("orders"), name: String::from("Orders"), kind: String::from("postgres"), environments },
+            passwords: BTreeMap::from([(String::from("SHOP_PW"), PasswordHere::CanCopy)]),
+        }
+    }
+
+    /// An imported connection takes this project's environments: the same named there, one not there left empty and
+    /// said rather than given another's database, and the place in use there when none match.
+    #[test]
+    fn an_imported_connection_takes_this_projects_environments() {
+        let envs = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let hosts = |c: &Connection| c.environments.iter().map(|(env, p)| format!("{env}={}", p.host)).collect::<Vec<_>>();
+        let (c, note, _) = fitted(&other(&[(EVERY, "db")]), &envs(&["dev", "prod"]));
+        assert_eq!((hosts(&c), note, c.id.as_str()), (vec![String::from("*=db")], None, ""));
+        let (c, note, same) = fitted(&other(&[("Dev", "d"), ("Prod", "p")]), &envs(&["dev", "test"]));
+        assert_eq!(hosts(&c), ["dev=d", "test="]);
+        assert!(note.unwrap().contains("no place in test") && !same);
+        let (c, note, same) = fitted(&other(&[("dev", "d"), ("prod", "p")]), &envs(&["local"]));
+        assert_eq!(hosts(&c), ["local=d"]);
+        assert!(note.unwrap().contains("its dev place") && same);
+    }
+
+    /// A name typed before importing stays, one from an import doesn't; only passwords still chosen are copied.
+    #[test]
+    fn importing_keeps_a_typed_name_and_copies_only_the_passwords_used() {
+        let mut e = Editing { at: None, was: None, connection: blank(), ports: BTreeMap::new(), error: None, imported: None };
+        e.import(Some(&other(&[(EVERY, "db")])), &[]);
+        assert_eq!((e.connection.name.as_str(), e.ports[EVERY].as_str()), ("Orders", "6543"));
+        assert_eq!(e.copying(), Some(Copying { path: String::from("/shop"), from: String::from("Shop"), names: vec![String::from("SHOP_PW")], everywhere: true }));
+        e.connection.environments.get_mut(EVERY).unwrap().password = String::from("OURS");
+        assert_eq!(e.copying(), None);
+        e.import(None, &[]);
+        assert_eq!(e.connection, blank());
+        e.connection.name = String::from("Mine");
+        e.import(Some(&other(&[(EVERY, "db")])), &[]);
+        assert_eq!(e.connection.name, "Mine");
+        e.imported.as_mut().unwrap().copy = false;
+        assert_eq!(e.copying(), None);
+    }
+
+    /// A connection set up in one project is imported into another from New Connection: chosen from a list, saved to
+    /// this project with its password's value, and only the variable's name in the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_is_imported_from_another_project_with_its_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let send = async |name: &str, args: Value| taskproxy::commands::from_window(&app, "taskproxy", name, Args::new(args).unwrap()).await.unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().replace('\\', "/");
+        for name in ["shop", "site"] {
+            std::fs::create_dir_all(dir.path().join(name).join(".taskproxy")).unwrap();
+            taskproxy::shell_view::testing::remember_project(&app, name, &path(name));
+        }
+        let theirs = r#"{ "connections": [{ "id": "orders", "name": "Orders", "kind": "postgres", "environments": { "*": { "host": "db.example.com", "port": 6543, "database": "orders", "user": "reader", "password": "SHOP_PW" } } }] }"#;
+        std::fs::write(dir.path().join("shop").join(DATABASES_FILE), theirs).unwrap();
+        let shop = send("get_project_data", json!({ "project": { "name": "shop", "path": path("shop") } })).await;
+        send("patch_project_data", json!({ "id": shop["id"], "patch": { "set": { "SHOP_PW": "made-up-value" } }, "screen": "test" })).await;
+        send("get_project_data", json!({ "project": { "name": "site", "path": path("site") } })).await;
+        let page = std::rc::Rc::new(std::cell::RefCell::new(DatabasesPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| ui.scroll_area("page", f32::INFINITY, |ui| drawn.borrow_mut().ui(ui)));
+        h.set_size(vec2(1100.0, 1200.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>, &DatabasesPage) -> bool| {
+            let started = Instant::now();
+            while !done(h, &page.borrow()) {
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                crate::ui::settle(h);
+            }
+            crate::ui::settle(h);
+        };
+        until(&mut h, "read", &|h, _| h.query(Role::Button, "New Connection").is_some());
+        h.click(Role::Button, "New Connection").step();
+        until(&mut h, "the others", &|h, _| h.query(Role::ComboBox, "Import from another project").is_some());
+        h.pass_time(1.0).steps(2);
+        h.click(Role::ComboBox, "Import from another project").steps(2);
+        h.click(Role::ListBoxOption, "shop: Orders (PostgreSQL, db.example.com:6543/orders)").steps(2);
+        assert!(h.query(Role::CheckBox, "Copy the value of SHOP_PW from shop").is_some(), "{}", h.tree().dump());
+        h.click(Role::Button, "Save Connection").step();
+        until(&mut h, "copied", &|_, p| p.note.as_ref().is_some_and(|(note, _)| note == "Connections saved, with the value of SHOP_PW from shop."));
+        let saved = std::fs::read_to_string(dir.path().join("site").join(DATABASES_FILE)).unwrap();
+        assert!(!saved.contains("made-up-value"));
+        let read = |text: &str| serde_json::from_str::<Databases>(text).unwrap();
+        assert_eq!(read(&saved), read(theirs));
+        assert_eq!(taskproxy::shell_view::project_value(&app, "SHOP_PW").map(|(_, v)| v), Some(json!("made-up-value")));
+        assert_eq!(crate::pickers::password_variables(&app), ["SHOP_PW"], "defined here as a secret");
     }
 }

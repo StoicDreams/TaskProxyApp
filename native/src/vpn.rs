@@ -324,7 +324,7 @@ impl VpnPage {
         let Some(removing) = self.removing else { return };
         let mut open = true;
         let (title, message) = match removing {
-            Removing::Profile => (String::from("Remove Profile"), String::from("Forget the VPN's profile on this computer? It disconnects, and its forwards and sign-in stay for a profile imported again. The .ovpn file itself is left as it is.")),
+            Removing::Profile => (String::from("Remove Profile"), format!("Forget the VPN profile {} on this computer? It disconnects, and its forwards and sign-in stay for a profile imported again. The .ovpn file itself is left as it is.", status["settings"]["profileName"].as_str().unwrap_or_default())),
             Removing::Forward(i) => {
                 let name = self.saved_settings(status).and_then(|s| s.forwards.get(i).map(|f| f.name.clone())).unwrap_or_default();
                 (String::from("Delete Port Forward"), format!("Delete the forward {name}? Tools using its address on this computer can no longer reach it."))

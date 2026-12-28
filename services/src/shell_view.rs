@@ -230,6 +230,15 @@ pub use crate::services::page_scripts::{ScriptLanguage, script_variables};
 /// A PowerShell script translated to Proxy Terminal's language, or each problem with its line.
 pub use crate::services::script_shell::to_proxy;
 
+/// What would run a PowerShell script in the open project, as `RunInfo::shell` names what ran one: "PowerShell",
+/// "Windows PowerShell" or "Proxy Terminal", by Settings and what's installed. `file` is a saved script's path. Looks
+/// for PowerShell, which starts programs: call it off the window's thread.
+pub fn script_shell(app: &AppCtx, text: &str, file: Option<&str>) -> &'static str {
+    use crate::services::script_shell::{Choice, SETTINGS_KEY, would_run};
+    let project = open_project_path(app).unwrap_or_default();
+    would_run(crate::os::of(app).as_ref(), Choice::from_value(&app_value(app, SETTINGS_KEY)), text, file, Path::new(&project))
+}
+
 /// The open project's active environment when it's marked protected (running a script or request there asks
 /// first): its name.
 pub fn protected_environment(app: &AppCtx) -> Option<String> {

@@ -108,6 +108,18 @@ pub(crate) fn command(os: &dyn crate::os::Os, text: &str) -> Result<crate::os::S
     Ok(spec.args(["-NoProfile", "-NonInteractive", "-Command", text]))
 }
 
+/// The name of what would run `text` (`Runner::name`), before it runs: a project's file at `file` (its path in the
+/// project), or a script with none. One that would be refused is named by what refuses it. Looking for PowerShell
+/// starts programs, so this waits.
+pub(crate) fn would_run(os: &dyn crate::os::Os, choice: Choice, text: &str, file: Option<&str>, project: &Path) -> &'static str {
+    let script_dir = file.map(|file| project.join(file)).and_then(|path| path.parent().map(Path::to_path_buf));
+    match choose(choice, os.find_pwsh(), os.own_program(), || translates(text, script_dir.as_deref(), project)) {
+        Ok(runner) => runner.name(),
+        Err(_) if choice == Choice::Pwsh => "PowerShell",
+        Err(_) => "Proxy Terminal",
+    }
+}
+
 /// What runs a script written in Proxy Terminal's own language: Proxy Terminal, whatever Settings chose, as Task
 /// Proxy's own program (`own`).
 pub(crate) fn proxy_terminal(own: Option<String>) -> Result<Runner, String> {
@@ -190,6 +202,30 @@ mod tests {
         assert_eq!(choose(Choice::Auto, None, own(), ok), Ok(Runner::Proxy("/opt/taskproxy".into())));
         let refused = choose(Choice::Auto, None, own(), untranslatable).unwrap_err();
         assert_eq!(refused, "PowerShell isn't installed, and Proxy Terminal can't run this script: line 1: the cmdlet Get-AzVM isn't translated");
+    }
+
+    /// What would run a script is named as Terminals names what ran it, by Settings and what's installed: with only
+    /// Windows PowerShell, by whether Proxy Terminal can translate it and the scripts it runs.
+    #[test]
+    fn what_would_run_a_script_is_named_before_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("tools")).unwrap();
+        fs::write(dir.path().join("tools/inner.ps1"), "Get-AzVM").unwrap();
+        let named = |os: &crate::os::Played, choice, text: &str| would_run(os, choice, text, Some("tools/build.ps1"), dir.path());
+        let bare = crate::os::Played::new();
+        for text in ["Write-Host 'a'", "Get-AzVM"] {
+            assert_eq!(named(&bare, Choice::Auto, text), "Proxy Terminal");
+            assert_eq!(named(&bare, Choice::Pwsh, text), "PowerShell");
+        }
+        let older = crate::os::Played::new();
+        older.program("powershell", |_| 0);
+        assert_eq!(named(&older, Choice::Auto, "Write-Host 'a'"), "Proxy Terminal");
+        assert_eq!(named(&older, Choice::Auto, "Get-AzVM"), "Windows PowerShell");
+        assert_eq!(named(&older, Choice::Auto, "& './inner.ps1'"), "Windows PowerShell", "found beside it");
+        let newer = crate::os::Played::new();
+        newer.pwsh(|_| 0);
+        assert_eq!(named(&newer, Choice::Auto, "Write-Host 'a'"), "PowerShell");
+        assert_eq!(named(&newer, Choice::Proxy, "Write-Host 'a'"), "Proxy Terminal");
     }
 
     /// What Task Proxy runs itself needs no PowerShell: it runs in Proxy Terminal without it, with the same arguments

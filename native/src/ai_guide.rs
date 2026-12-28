@@ -359,7 +359,11 @@ impl Review {
         }
         if open.asking_reload {
             let mut asked = true;
-            match ui.confirm_dialog(&mut asked, "Reload", "Read the file again? What's checked here is lost.", "Discard My Change", "Cancel") {
+            // (Named, so what's read again and what's lost are seen: 2026-12-28)
+            let what = open.guided.saved.trim_end_matches(" saved.").to_lowercase();
+            let checked: Vec<&str> = open.proposal.items.iter().zip(&open.take).filter(|(_, take)| **take).map(|(i, _)| i.name.as_str()).collect();
+            let lost = if checked.is_empty() { String::from("What's proposed here is lost.") } else { format!("What's checked here is lost: {}.", checked.join(", ")) };
+            match ui.confirm_dialog(&mut asked, "Reload", &format!("Read the project's {what} again? {lost}"), "Discard My Change", "Cancel") {
                 Some(true) => {
                     self.saving = false;
                     self.reload = true;

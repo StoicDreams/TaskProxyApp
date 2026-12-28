@@ -475,6 +475,14 @@ impl Favorites {
     }
 
     /// Trusts the project the favorite waiting for it runs in, then runs it.
+    /// The favorite `id`'s name and its project's, for the question before trusting it.
+    fn trust_names(&self, id: &str) -> (String, String) {
+        let favorite = self.all().into_iter().find(|f| f["id"] == id).unwrap_or_default();
+        let path = normalize(favorite["project"].as_str().unwrap_or_default());
+        let project = taskproxy::shell_view::projects(&self.app).into_iter().find(|p| normalize(&p.path) == path).map(|p| p.name).filter(|n| !n.is_empty()).unwrap_or(path);
+        (favorite["name"].as_str().unwrap_or_default().to_string(), project)
+    }
+
     fn trust_and_run(&mut self, id: &str, page: &[(String, String)]) {
         let Some(favorite) = self.all().into_iter().find(|f| f["id"] == id) else {
             return;
@@ -881,9 +889,10 @@ impl Favorites {
         }
         if let Some(id) = self.trust.clone() {
             // Asked in a dialog: Cancel at the left, the action at the right
+            let (name, project) = self.trust_names(&id);
             let mut open = true;
             let answer = crate::layout::DialogForm::new("Trust This Project?", &[Action::new("Trust Project & Run", "primary")]).width(520.0).show(ui, &mut open, |ui| {
-                ui.wrapped_label("This favorite's script comes from a project not trusted yet, and can do anything your user account can do. Only continue if you trust this project.");
+                ui.wrapped_label(&format!("{name}'s script comes from {project}, which isn't trusted yet, and can do anything your user account can do. Only continue if you trust {project}."));
             });
             if answer.cancelled {
                 self.trust = None;

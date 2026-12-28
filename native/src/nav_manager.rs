@@ -452,8 +452,8 @@ impl NavManager {
         let page = item.url.is_some();
         let name = match (item.name.is_empty(), page) {
             (false, _) => item.name.clone(),
-            (true, true) => String::from("this page"),
-            (true, false) => String::from("this folder"),
+            (true, true) => format!("the page {}", item.url.as_deref().unwrap_or_default()),
+            (true, false) => String::from("the folder with no name"),
         };
         let mut open = true;
         let answer = if page {

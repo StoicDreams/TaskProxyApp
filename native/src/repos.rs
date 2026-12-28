@@ -1180,11 +1180,13 @@ impl Repos {
         if !self.confirming_pulls || self.going() {
             return;
         }
-        let count = self.chosen().len();
+        let projects: Vec<String> = self.chosen().into_iter().map(|(name, _)| name).collect();
         let (plugin, name) = self.open_plugins.get(self.open_plugin).cloned().unwrap_or_default();
         let mut open = true;
         let answer = crate::layout::DialogForm::new("Open Pull Requests", &[crate::widgets::Action::icon("Open Them", "code-pull-request", "success")]).width(480.0).show(ui, &mut open, |ui| {
-            ui.wrapped_label(&format!("Open a pull request on {name} in each of {count} {}? Each project's branch is pushed first.", if count == 1 { "project" } else { "projects" }));
+            let (count, title) = (projects.len(), self.pr_title.trim());
+            let titled = if title.is_empty() { String::new() } else { format!(" titled \"{title}\"") };
+            ui.wrapped_label(&format!("Open a pull request{titled} on {name} in {}? Each project's branch is pushed first.", if count == 1 { projects[0].clone() } else { format!("each of {count} projects: {}", projects.join(", ")) }));
         });
         if answer.pressed == Some(0) {
             self.confirming_pulls = false;
@@ -1752,7 +1754,8 @@ mod tests {
         // Asked first in a dialog, and Cancel sends nothing
         harness.click(Role::Button, "Open 2 Pull Requests").step();
         harness.pass_time(1.0).steps(2);
-        harness.get_label("Open a pull request on Hosting in each of 2 projects? Each project's branch is pushed first.");
+        let asks = |order: &str| harness.query(Role::Label, &format!("Open a pull request titled \"Share the change\" on Hosting in each of 2 projects: {order}? Each project's branch is pushed first.")).is_some();
+        assert!(asks("app, lib") || asks("lib, app"), "{}", harness.tree().dump());
         harness.click(Role::Button, "Cancel").step();
         assert!(!repos.borrow().confirming_pulls && repos.borrow().batch.is_none());
         harness.click(Role::Button, "Open 2 Pull Requests").step();

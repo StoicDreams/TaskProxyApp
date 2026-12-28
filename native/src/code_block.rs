@@ -200,6 +200,7 @@ pub fn bar_with(ui: &mut Ui, title: &str, language: &str, copy_label: Option<&st
     more(&mut row);
     drop(row);
     let mut tag_ink = ink;
+    let plain = action.is_none();
     let mut tagged = false;
     if let (Some(action), false) = (action, language.is_empty()) {
         let at = Rect::from_min_max(vec2(bar.max.x - tag.size.x - 14.0, bar.min.y + 2.0), vec2(bar.max.x - 6.0, bar.max.y - 2.0));
@@ -217,6 +218,13 @@ pub fn bar_with(ui: &mut Ui, title: &str, language: &str, copy_label: Option<&st
         ui.access(&r, Role::Button, action.name);
         ui.tooltip(&r, action.tip);
         tagged = r.clicked();
+    }
+    // (Read by a screen reader too, where it isn't a button named for what it does)
+    if plain && !language.is_empty() {
+        let at = Rect::from_min_max(vec2(bar.max.x - tag.size.x - 10.0, bar.min.y), bar.max);
+        let id = ui.next_id();
+        let r = ui.interact(at, id, Sense::HOVER);
+        ui.access(&r, Role::Label, language);
     }
     if !language.is_empty() {
         ui.paint_galley(vec2(bar.max.x - tag.size.x - 10.0, bar.center().y - tag.size.y / 2.0), &tag, tag_ink);

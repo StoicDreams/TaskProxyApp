@@ -69,6 +69,13 @@ impl Run {
         (self.project_id.clone(), self.id.clone())
     }
 
+    /// Whether it ran a script with no file of its own to read: a page's, or one named for what it's for, such as a
+    /// commit's Before Commit or a terminal a script opened (2026-12-28: Before Commit was read as a file, and said
+    /// it couldn't be found).
+    fn has_no_file(&self) -> bool {
+        self.is_page_script || !is_script_file(&self.id)
+    }
+
     /// Whether it failed: stopped, or ended with a code other than 0.
     pub fn failed(&self) -> bool {
         !self.running && (self.stopped || self.exit_code.is_some_and(|code| code != 0))
@@ -92,6 +99,9 @@ impl Run {
         if self.shell.is_empty() { ran } else { format!("{ran} in {}", self.shell) }
     }
 }
+
+/// What `Run::shell` says when Proxy Terminal ran it.
+const PROXY_TERMINAL: &str = "Proxy Terminal";
 
 /// How often a running script's time is drawn again, in seconds.
 const TIMER_STEP: f64 = 0.1;
@@ -390,10 +400,15 @@ pub struct Runner {
     pub unread: Option<String>,
 }
 
+/// Whether a terminal's id is a saved script's path.
+fn is_script_file(id: &str) -> bool {
+    id.to_lowercase().ends_with(".ps1")
+}
+
 impl Runner {
     /// Whether it's a saved script of the project (a `.ps1` that isn't a page script), which saves to its file.
     pub fn is_file(&self) -> bool {
-        !self.read_only && self.key.as_ref().is_some_and(|key| key.1.to_lowercase().ends_with(".ps1"))
+        !self.read_only && self.key.as_ref().is_some_and(|key| is_script_file(&key.1))
     }
 
     /// Whether it has changes Save or Reset would act on.
@@ -411,9 +426,30 @@ struct RunnerDerived {
     key: Option<Key>,
     full_path: bool,
     values: serde_json::Map<String, Value>,
+    /// What runs it (`Terminals::runner_shell`).
+    shell: String,
     params: std::rc::Rc<Vec<crate::script::Param>>,
     command: std::rc::Rc<String>,
 }
+
+/// What would run the runner's script, for its command's label: looked for off the window's thread, as finding
+/// PowerShell starts programs.
+#[derive(Default)]
+struct WouldRun {
+    /// Its name ("PowerShell", "Windows PowerShell" or "Proxy Terminal"), empty until it's known.
+    name: String,
+    /// What it was last looked for: the script's terminal and text, and Settings' choice.
+    asked: Option<(Option<Key>, String, Value)>,
+    asking: bool,
+    /// When the script last changed by typing, waited out before looking again.
+    typed: Option<std::time::Instant>,
+}
+
+/// How long typing in the script is waited out before what would run it is looked for again.
+const SHELL_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The app data key holding what Settings chose to run scripts with (`services::script_shell`).
+const SCRIPT_SHELL: &str = "app-script-shell";
 
 #[cfg(test)]
 thread_local! {
@@ -442,6 +478,8 @@ enum Incoming {
         output: Option<Value>,
     },
     Scripts(Vec<String>),
+    /// What would run the runner's script (`WouldRun`).
+    WouldRun(String),
     /// A run started on another computer, to follow here.
     RemoteStarted(crate::run_on::RemoteRun),
     /// A saved script's text, read for the runner, or why it couldn't be.
@@ -585,6 +623,7 @@ pub struct Terminals {
     pub open_page: Option<String>,
     /// The command shown over the script, highlighted: its text and each line's runs.
     highlights: crate::code_block::Highlights,
+    would_run: WouldRun,
     /// The runner's parameters and command, and what they were worked out from.
     derived: Option<RunnerDerived>,
     /// Runs on other computers shown here.
@@ -683,6 +722,7 @@ impl Terminals {
             ai: terminals_ai::AiState::default(),
             highlights: crate::code_block::Highlights::new(wake.clone()),
             derived: None,
+            would_run: WouldRun::default(),
             text_pages: Vec::new(),
             open_page: None,
             followed,
@@ -882,6 +922,10 @@ impl Terminals {
                 self.runs.retain(|known| known.key() != key);
                 match run.as_ref().and_then(Run::from_value) {
                     Some(run) => {
+                        // (A script that ended may have installed PowerShell: what would run one is looked for again)
+                        if !run.running {
+                            self.would_run.asked = None;
+                        }
                         // A new run, or its output cleared, starts its screen again.
                         if let Some(screen) = self.screens.get_mut(&key)
                             && (screen.run != run.run || screen.cleared != run.cleared)
@@ -1005,6 +1049,10 @@ impl Terminals {
                 }
             }
             Incoming::Scripts(scripts) => self.scripts = scripts,
+            Incoming::WouldRun(name) => {
+                self.would_run.asking = false;
+                self.would_run.name = name;
+            }
             Incoming::RemoteStarted(run) => {
                 self.runner.note = Some((format!("Script started on {}.", run.name), fabric_ui::Variant::Success));
                 self.follow_remote(&run);
@@ -1168,7 +1216,7 @@ impl Terminals {
         }
         if key.1 == "live" {
             self.runner.text = self.live.clone();
-        } else if key.0 != open || run.as_ref().is_some_and(|r| r.is_page_script) {
+        } else if key.0 != open || run.as_ref().is_some_and(Run::has_no_file) {
             self.runner.read_only = true;
             self.runner.text = run.map(|r| r.script).unwrap_or_default();
         } else {
@@ -1648,13 +1696,25 @@ impl Terminals {
         }
         if self.confirm_kill {
             let mut open = true;
-            let answer = ui.confirm_dialog(&mut open, "Kill All Scripts", "End every script running in this project now? Their output stays.", "Kill All", "Cancel");
+            let answer = ui.confirm_dialog(&mut open, "Kill All Scripts", &self.kill_question(), "Kill All", "Cancel");
             if answer == Some(true) {
                 self.act("kill_all_scripts", json!({}));
             }
             if answer.is_some() || !open {
                 self.confirm_kill = false;
             }
+        }
+    }
+
+    /// What Kill All asks: the scripts it ends, by name.
+    fn kill_question(&self) -> String {
+        let open = self.open_id();
+        let running: Vec<&str> = self.runs.iter().filter(|r| r.running && r.project_id == open).map(|r| r.name.as_str()).collect();
+        let project = crate::trust::project_name(&self.app);
+        match running.len() {
+            0 => format!("End every script running in {project} now? None is running."),
+            1 => format!("End {}, running in {project}, now? Its output stays.", running[0]),
+            n => format!("End the {n} scripts running in {project} now? They are {}. Their output stays.", running.join(", ")),
         }
     }
 
@@ -1762,9 +1822,17 @@ impl Terminals {
         if let Some(unread) = &self.runner.unread {
             crate::widgets::alert(ui, unread, "danger", false);
         } else if self.runner.read_only {
-            ui.wrapped_label("Page scripts run from their page, which fills in their variables. Values are masked here.");
+            let run = self.runner.key.as_ref().and_then(|key| self.runs.iter().find(|r| r.key() == *key));
+            let note = match run {
+                Some(run) if !run.is_page_script && run.has_no_file() => String::from("This is what ran. It has no script file of its own, so it can't be changed or run from here."),
+                // (Another project's saved script was called a page's, 2026-12-28)
+                Some(run) if !run.is_page_script => format!("This is {}'s script. Open that project to change it or run it.", run.project_name),
+                _ => String::from("Page scripts run from their page, which fills in their variables. Values are masked here."),
+            };
+            ui.wrapped_label(&note);
         }
-        let (params, command) = self.runner_derived();
+        let shell = self.runner_shell(ui);
+        let (params, command) = self.runner_derived(&shell);
         let has_values = params.iter().any(|p| match self.runner.values.get(&p.name) {
             Some(Value::Bool(on)) => *on,
             Some(Value::String(v)) => !v.is_empty(),
@@ -1856,8 +1924,9 @@ impl Terminals {
                 }
             });
         }
-        // The command it runs as, in a PowerShell block with Copy (empty with no script shown)
-        self.code_block_ui(ui, &command);
+        // The command it runs as, under a bar with Copy and what runs it (empty with no script shown). A script with no
+        // file has no command, so its bar is over the script itself, which Copy copies
+        self.code_block_ui(ui, &shell, &command);
         let rows = ((ui.available_height() / ui.theme().row_height) as usize).clamp(4, 40);
         // (It has the rest of the pane, which doesn't scroll: a longer script scrolls in its box)
         let options = fabric_ui::widgets::TextBoxOptions { rows, most: ui.available_height().max(ui.theme().row_height * 4.0), read_only: !editable, ..Default::default() };
@@ -1870,13 +1939,14 @@ impl Terminals {
     /// The runner's script's parameters and the command they give, worked out again only when the script, its
     /// values, Full Path or the terminal changed (2026-12-09: the script was read, the command made and the project's
     /// path asked for every frame).
-    fn runner_derived(&mut self) -> (std::rc::Rc<Vec<crate::script::Param>>, std::rc::Rc<String>) {
+    fn runner_derived(&mut self, shell: &str) -> (std::rc::Rc<Vec<crate::script::Param>>, std::rc::Rc<String>) {
         let r = &self.runner;
         if let Some(d) = &self.derived
             && d.text == r.text
             && d.key == r.key
             && d.full_path == r.full_path
             && d.values == r.values
+            && d.shell == shell
         {
             return (d.params.clone(), d.command.clone());
         }
@@ -1889,24 +1959,85 @@ impl Terminals {
             }
         };
         let command = std::rc::Rc::new(match &r.key {
-            Some(key) => {
+            Some(key) if is_script_file(&key.1) => {
                 let root = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
-                crate::script::command(&key.1, &root, r.full_path, &params, &r.values)
+                let command = crate::script::command(&key.1, &root, r.full_path, &params, &r.values);
+                if shell == PROXY_TERMINAL { crate::script::proxy_command(&command) } else { command }
             }
-            None => String::new(),
+            _ => String::new(),
         });
-        self.derived = Some(RunnerDerived { text: r.text.clone(), key: r.key.clone(), full_path: r.full_path, values: r.values.clone(), params: params.clone(), command: command.clone() });
+        self.derived = Some(RunnerDerived { text: r.text.clone(), key: r.key.clone(), full_path: r.full_path, values: r.values.clone(), shell: shell.to_string(), params: params.clone(), command: command.clone() });
         (params, command)
     }
 
-    /// A PowerShell block, as Web UI's `webui-code` draws one: a bar with Copy and the language over the code,
-    /// highlighted, drawn as pages draw theirs.
-    fn code_block_ui(&mut self, ui: &mut Ui, code: &str) {
-        if crate::code_block::bar(ui, "", "powershell", "Copy code", |_| {}) {
+    /// What runs the runner's script, for its command's label: what runs or ran it when it's running or only shown,
+    /// else what would run it now, by Settings and what's installed (2026-12-28: the label said PowerShell whatever
+    /// ran it). Empty until it's known.
+    fn runner_shell(&mut self, ui: &mut Ui) -> String {
+        let Some(key) = &self.runner.key else {
+            return String::new();
+        };
+        if let Some(run) = self.runs.iter().find(|r| r.key() == *key)
+            && !run.shell.is_empty()
+            && (run.running || self.runner.read_only)
+        {
+            return run.shell.clone();
+        }
+        // (Not known before it starts, or kept by a run that never did)
+        if self.runner.read_only {
+            return String::new();
+        }
+        let choice = taskproxy::shell_view::app_value(&self.app, SCRIPT_SHELL);
+        let w = &mut self.would_run;
+        let same = w.asked.as_ref().is_some_and(|(k, text, chose)| *k == self.runner.key && *text == self.runner.text && *chose == choice);
+        if !w.asking && !same {
+            // Typing is waited out; anything else (another script, its file read, Settings) is looked for at once
+            let typing = w.asked.as_ref().is_some_and(|(k, _, chose)| *k == self.runner.key && *chose == choice) && self.runner.saved.as_ref() != Some(&self.runner.text);
+            let changed = self.derived.as_ref().is_none_or(|d| d.text != self.runner.text);
+            if typing && (changed || w.typed.is_none()) {
+                w.typed = Some(std::time::Instant::now());
+            }
+            let left = w.typed.filter(|_| typing).map_or(std::time::Duration::ZERO, |at| SHELL_DELAY.saturating_sub(at.elapsed()));
+            if left.is_zero() {
+                self.look_for_shell(choice);
+            } else {
+                ui.ctx().request_repaint_after(left.as_secs_f64());
+            }
+        }
+        self.would_run.name.clone()
+    }
+
+    /// Looks for what would run the runner's script, off the window's thread.
+    fn look_for_shell(&mut self, choice: Value) {
+        let (key, text) = (self.runner.key.clone(), self.runner.text.clone());
+        let file = key.as_ref().map(|k| k.1.clone()).filter(|id| is_script_file(id));
+        self.would_run.typed = None;
+        self.would_run.asking = true;
+        self.would_run.asked = Some((key, text.clone(), choice));
+        let (app, inbox, wake, in_flight) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.in_flight.clone());
+        in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        taskproxy::app::spawn_blocking(move || {
+            let name = taskproxy::shell_view::script_shell(&app, &text, file.as_deref());
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::WouldRun(name.to_string()));
+            }
+            in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            wake();
+        });
+    }
+
+    /// A block as Web UI's `webui-code` draws one: a bar with Copy and what runs the script (`shell`) over `command`,
+    /// highlighted as its language, drawn as pages draw theirs. With no command, only the bar, whose Copy copies the
+    /// script beneath it.
+    fn code_block_ui(&mut self, ui: &mut Ui, shell: &str, command: &str) {
+        let code = if command.is_empty() { self.runner.text.as_str() } else { command };
+        if crate::code_block::bar(ui, "", shell, "Copy code", |_| {}) {
             self.call("copy_text", json!({ "text": code }), |result| result.err().map(Incoming::Failed));
         }
-        let tokens = self.highlights.tokens("command.ps1", code);
-        crate::code_block::lines(ui, code, tokens);
+        if !command.is_empty() {
+            let tokens = self.highlights.tokens(if shell == PROXY_TERMINAL { "command.proxsh" } else { "command.ps1" }, command);
+            crate::code_block::lines(ui, command, tokens);
+        }
     }
 
     /// The terminal: "Terminal:" and its run's state, Stop, Select All and Clear Output at the right, then its
@@ -2887,13 +3018,95 @@ mod tests {
         terminals.borrow_mut().shown = only("All Running");
         panel.steps(3);
         assert!(terminals.borrow().runner.read_only);
-        assert!(panel.query(Role::Label, "Page scripts run from their page, which fills in their variables. Values are masked here.").is_some());
+        assert!(panel.query(Role::Label, "This is what ran. It has no script file of its own, so it can't be changed or run from here.").is_some());
         assert!(panel.query(Role::Label, "Script Content:").is_some());
         assert!(panel.query(Role::Button, "Copy code").is_some());
         for button in ["Run", "Reset", "Save", "Save As", "Clear Params"] {
             assert!(panel.query(Role::Button, button).is_none(), "{button}");
         }
         assert!(panel.query(Role::ToggleButton, "Full Path").is_none());
+    }
+
+    /// The script's bar names what runs it: what would, by Settings and what's installed, and what did for a run only
+    /// shown (2026-12-28: it said PowerShell whatever ran it). In Proxy Terminal, the command is in its language.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_scripts_bar_names_what_runs_it() {
+        let (terminals, mut panel, _dir) = panel(Vec::new(), 1200.0);
+        let app = terminals.borrow().app.clone();
+        let computer = taskproxy::shell_view::testing::play_computer(&app);
+        // No PowerShell is installed: Proxy Terminal would run it
+        {
+            let mut t = terminals.borrow_mut();
+            (t.shown, t.scripts) = (only("Saved"), vec![String::from("a.ps1")]);
+            t.selected = Some((String::new(), String::from("a.ps1")));
+            t.runner = Runner { key: t.selected.clone(), text: String::from("Write-Host 'a'"), saved: Some(String::from("Write-Host 'a'")), ..Runner::default() };
+        }
+        crate::ui::settle(&mut panel);
+        assert!(panel.query(Role::Label, "Proxy Terminal").is_some(), "{}", panel.tree().dump());
+        assert!(panel.query(Role::Label, "PowerShell").is_none());
+        let command = terminals.borrow().derived.as_ref().unwrap().command.clone();
+        assert_eq!(*command, crate::script::proxy_command("& './a.ps1'"));
+        // PowerShell is installed by a script that ran: it would now
+        computer.pwsh(|_| 0);
+        terminals.borrow_mut().receive(Incoming::Changed { key: key("install"), run: Some(run("install", false, 0, 1)) });
+        crate::ui::settle(&mut panel);
+        assert!(panel.query(Role::Label, "PowerShell").is_some(), "{}", panel.tree().dump());
+        assert_eq!(**terminals.borrow().derived.as_ref().unwrap().command, *"& './a.ps1'");
+        // Settings' choice is followed at once
+        let args = Args::new(json!({ "patch": { "set": { "app-script-shell": "proxy" } }, "screen": "test" })).unwrap();
+        taskproxy::commands::from_window(&app, WINDOW, "patch_app_data", args).await.unwrap();
+        crate::ui::settle(&mut panel);
+        assert!(panel.query(Role::Label, "Proxy Terminal").is_some(), "{}", panel.tree().dump());
+        // One only shown says what ran it
+        let mut ran = run("theirs.ps1", true, 0, 1);
+        ran["shell"] = json!("Windows PowerShell");
+        {
+            let mut t = terminals.borrow_mut();
+            t.shown = only("All Running");
+            t.receive(Incoming::Runs(vec![ran]));
+        }
+        crate::ui::settle(&mut panel);
+        assert!(panel.query(Role::Label, "Windows PowerShell").is_some(), "{}", panel.tree().dump());
+        assert!(panel.query(Role::Label, "This is Repo's script. Open that project to change it or run it.").is_some());
+    }
+
+    /// Kill All names the scripts it would end, and not another project's or one that ended (2026-12-28).
+    #[test]
+    fn kill_all_names_the_scripts_it_ends() {
+        let (mut terminals, _dir) = terminals();
+        let here = |id: &str, running| {
+            let mut run = run(id, running, 0, 1);
+            run["projectId"] = json!("");
+            run
+        };
+        terminals.receive(Incoming::Runs(vec![here("build.ps1", true), here("old.ps1", false), run("theirs.ps1", true, 0, 1)]));
+        assert_eq!(terminals.kill_question(), "End build.ps1, running in this project, now? Its output stays.");
+        terminals.receive(Incoming::Runs(vec![here("a.ps1", true), here("b.ps1", true)]));
+        let asked = terminals.kill_question();
+        assert!(asked.starts_with("End the 2 scripts") && asked.contains("a.ps1") && asked.contains("b.ps1"), "{asked}");
+    }
+
+    /// A run with no script file, such as a commit's Before Commit, shows what it ran, rather than being read as a
+    /// file that can't be found (2026-12-28), and has no command naming one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_with_no_script_file_shows_what_it_ran() {
+        let (terminals, mut panel, _dir) = panel(Vec::new(), 1200.0);
+        let mut ran = run("Before Commit", false, 0, 1);
+        // (The open project's: none is open here, whose id is empty)
+        ran["projectId"] = json!("");
+        ran["script"] = json!("& './tools/check.ps1' -Fast");
+        ran["shell"] = json!("Proxy Terminal");
+        terminals.borrow_mut().receive(Incoming::Runs(vec![ran]));
+        terminals.borrow_mut().show_script(Some((String::new(), String::from("Before Commit"))));
+        crate::ui::settle(&mut panel);
+        {
+            let t = terminals.borrow();
+            assert_eq!((t.runner.unread.as_deref(), t.runner.text.as_str(), t.runner.read_only), (None, "& './tools/check.ps1' -Fast", true));
+            assert!(t.derived.as_ref().unwrap().command.is_empty(), "no command for a file that isn't there");
+        }
+        assert!(panel.query(Role::Label, "This is what ran. It has no script file of its own, so it can't be changed or run from here.").is_some(), "{}", panel.tree().dump());
+        assert!(panel.query(Role::Label, "Proxy Terminal").is_some());
+        assert!(panel.query(Role::Button, "Run").is_none());
     }
 
     /// The runner's parameters are read from its script once, and again only once it's edited, and its command's

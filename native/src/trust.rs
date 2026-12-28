@@ -8,6 +8,11 @@ use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
+/// The open project's name, for a question about it.
+pub fn project_name(app: &AppCtx) -> String {
+    taskproxy::shell_view::open_project(app).map(|p| p.name).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| String::from("this project"))
+}
+
 /// Whether `err` is the services' refusal of a project not trusted yet (each says it its own way).
 pub fn is_refusal(err: &str) -> bool {
     ["before running its scripts", "is not trusted to", "before its agents run", "run only in a trusted project"].iter().any(|said| err.contains(said))
@@ -68,7 +73,7 @@ impl<A: Clone + Send + 'static> TrustAsk<A> {
         }
         let then = self.asked.clone()?;
         let project = taskproxy::shell_view::open_project(app);
-        let name = project.as_ref().map_or_else(|| String::from("this project"), |p| p.name.clone());
+        let name = project_name(app);
         let mut open = true;
         let mut trust = false;
         let mut cancelled = false;

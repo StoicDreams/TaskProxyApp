@@ -522,10 +522,10 @@ impl Git {
             .and_then(|b| b["currentBranch"].as_str().map(String::from));
         Some(match what {
             Confirm::Merge(branch) => (
-                format!(
-                    "Merge {branch} into the current branch ({})?",
-                    current.unwrap_or_default()
-                ),
+                match current.filter(|c| !c.is_empty()) {
+                    Some(current) => format!("Merge {branch} into {current}?"),
+                    None => format!("Merge {branch} into what's checked out now?"),
+                },
                 "",
                 "Merge",
             ),
@@ -535,8 +535,8 @@ impl Git {
                 "Delete",
             ),
             Confirm::DeleteBranch(branch, false) => (format!("Delete the branch {branch}?"), "", "Delete"),
-            Confirm::DeleteUnmerged(_, err) => (
-                format!("Delete Unmerged Branch? {err}"),
+            Confirm::DeleteUnmerged(branch, err) => (
+                format!("Delete the branch {branch}, whose commits aren't merged? {err}"),
                 "Its commits can only be found again through Git's reflog, and only for a while.",
                 "Delete Anyway",
             ),
@@ -545,9 +545,9 @@ impl Git {
             }
             Confirm::DeleteToken => (
                 if self.tabs.token_global {
-                    String::from("Delete your global token?")
+                    String::from("Delete your global token, used by every project without its own?")
                 } else {
-                    String::from("Delete this project's token?")
+                    format!("Delete the token kept for {}?", crate::trust::project_name(&self.app))
                 },
                 "",
                 "Delete Token",
@@ -1759,6 +1759,8 @@ mod tests {
         assert!(question.contains("from the remote") && warning.contains("everyone"), "{question} {warning}");
         let (question, _, _) = git.confirm_text(&Confirm::DeleteBranch(String::from("release/2"), false)).unwrap();
         assert_eq!(question, "Delete the branch release/2?");
+        let (question, _, _) = git.confirm_text(&Confirm::DeleteUnmerged(String::from("fix/one"), String::from("It isn't merged."))).unwrap();
+        assert_eq!(question, "Delete the branch fix/one, whose commits aren't merged? It isn't merged.");
         assert!(is_remote(&json!({ "isRemote": true }), "upstream/main"));
         assert!(!is_remote(&json!({ "isRemote": false }), "origin/local-name"));
         assert!(is_remote(&json!({}), "origin/main") && !is_remote(&json!({}), "release/2"));

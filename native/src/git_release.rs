@@ -223,7 +223,9 @@ impl Release {
         self.save_ui(ui, app, wake, repo, busy);
         if self.asking_redraft {
             let mut open = true;
-            if let Some(yes) = ui.confirm_dialog(&mut open, "Draft Again", "Draft the notes again from the commits? Your changes to them are lost.", "Draft Again", "Cancel") {
+            let version = self.version.trim();
+            let asked = format!("Draft {}'s notes{} again from the commits? Your changes to them are lost.", crate::git::repo_called(app, repo), if version.is_empty() { String::new() } else { format!(" for {version}") });
+            if let Some(yes) = ui.confirm_dialog(&mut open, "Draft Again", &asked, "Draft Again", "Cancel") {
                 if yes {
                     self.draft(app, wake, repo);
                 }

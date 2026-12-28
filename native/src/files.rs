@@ -3352,7 +3352,7 @@ impl Files {
             // Asked in a dialog: Cancel at the left, the action at the right
             let mut open = true;
             let answer = crate::layout::DialogForm::new("Trust This Project?", &[crate::widgets::Action::new("Trust", "primary")]).width(520.0).show(ui, &mut open, |ui| {
-                ui.wrapped_label(&format!("A language server reads the project and can run its code, such as build scripts. Trust this project to start {language}'s in it, and to run its scripts."));
+                ui.wrapped_label(&format!("A language server reads the project and can run its code, such as build scripts. Trust {} to start {language}'s in it, and to run its scripts.", crate::trust::project_name(&self.app)));
             });
             if answer.cancelled {
                 self.lsp_trust = None;
@@ -3484,7 +3484,7 @@ impl Files {
             // Asked in a dialog: Cancel at the left, the action at the right
             let mut open = true;
             let answer = crate::layout::DialogForm::new("Trust This Project?", &[crate::widgets::Action::new("Trust Project and Run", "primary")]).width(520.0).show(ui, &mut open, |ui| {
-                ui.wrapped_label("This project isn't trusted to run its scripts yet. A project's scripts can do anything your user account can, so only trust one you know.");
+                ui.wrapped_label(&format!("Run {path}? {} isn't trusted to run its scripts yet. A project's scripts can do anything your user account can, so only trust one you know.", crate::trust::project_name(&self.app)));
             });
             if answer.cancelled {
                 self.trust = None;

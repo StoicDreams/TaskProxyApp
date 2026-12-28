@@ -455,7 +455,7 @@ impl Secrets {
         }
         if self.asking_rewrite {
             let mut open = true;
-            let text = format!("Replace the {} value{} ticked with ***REMOVED*** in every commit of every local branch and tag? This rewrites history: force push it afterwards, and everyone else must clone it afresh. What each branch was is noted in .git/taskproxy-rewrite.log.", self.chosen.len(), if self.chosen.len() == 1 { "" } else { "s" });
+            let text = format!("Replace the {} value{} ticked with ***REMOVED*** in every commit of every local branch and tag of {}? This rewrites history: force push it afterwards, and everyone else must clone it afresh. What each branch was is noted in .git/taskproxy-rewrite.log.", self.chosen.len(), if self.chosen.len() == 1 { "" } else { "s" }, crate::git::repo_called(app, repo));
             if let Some(yes) = ui.confirm_dialog(&mut open, "Replace in History", &text, "Replace", "Cancel") {
                 if yes {
                     self.busy = true;

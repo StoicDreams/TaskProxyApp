@@ -557,6 +557,17 @@ commands! {
             app, &patch, shared_data::apply_project_patch(app.clone(), app.state(), app.state(), a.get("id")?, patch.clone(), screen, from.window()),
         ).await
     };
+    // Another project's database connections, and the passwords of one copied into the open project (never given to a
+    // screen)
+    Desktop databases_others => databases::databases_others(app).await;
+    Desktop databases_copy_passwords => {
+        let id: String = a.get("id")?;
+        let patch = databases::password_patch(app, &id, &a.get::<String>("from")?, &a.get::<Vec<String>>("names")?, a.get("everywhere")?).await?;
+        let screen = screen(from, a)?;
+        crate::remote::variable_sync::edit(
+            app, &patch, shared_data::apply_project_patch(app.clone(), app.state(), app.state(), id, patch.clone(), screen, from.window()),
+        ).await
+    };
     // Another project's Git token used in the open one (its value never given to a screen)
     Desktop git_project_tokens => { let r: Result<_, String> = Ok(git_controller::git_project_tokens(app).await); r };
     Desktop git_use_project_token => {

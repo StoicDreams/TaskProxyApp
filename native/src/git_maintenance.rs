@@ -38,14 +38,18 @@ pub struct Maintenance {
     working: usize,
     pub note: Option<(String, &'static str)>,
     asking: Option<Asking>,
+    /// The branch checked out, for its question.
+    pub branch: Option<String>,
     pub message: String,
     /// A rewrite was made: the Git Controller reads its repo again.
     pub rewritten: bool,
 }
 
-/// What Force Push asks, saying what's lost: origin's commits that this copy's branches don't have (2026-12-10: it
-/// said only that what's there is replaced).
-pub const FORCE_PUSH_ASKED: &str = "Send every local branch and tag over origin's, replacing what's there? Commits on origin that your local branches don't have, such as others' pushed since you last pulled, are lost from it. Everyone else must then clone it afresh.";
+/// What Force Push asks of the repo called `repo`, saying what's lost: origin's commits that this copy's branches don't
+/// have (2026-12-10: it said only that what's there is replaced).
+fn force_push_asked(repo: &str) -> String {
+    format!("Send every local branch and tag of {repo} over origin's, replacing what's there? Commits on origin that your local branches don't have, such as others' pushed since you last pulled, are lost from it. Everyone else must then clone it afresh.")
+}
 
 /// A size as people read it.
 pub fn size(bytes: u64) -> String {
@@ -240,12 +244,14 @@ impl Maintenance {
         let mut open = true;
         let chosen: Vec<String> = self.chosen.iter().cloned().collect();
         let trusted = taskproxy::shell_view::open_project_trusted(app);
+        let called = crate::git::repo_called(app, repo);
+        let branch = self.branch.as_deref().unwrap_or("the branch checked out");
         let (title, text, act) = match asking {
-            Asking::Remove => ("Remove from History", format!("Take {} out of every commit of every local branch and tag? Their files stay on disk, untracked. This rewrites history.", chosen.join(", ")), "Remove"),
-            Asking::Squash => ("Start History Again", String::from("Make the branch checked out one commit holding its files now? Its history before is let go once compacted. This rewrites history."), "Start Again"),
-            Asking::Compact if !trusted => ("Compact Repository", String::from("Let go of everything no branch or tag refers to any more? What was rewritten can't be put back after this. This runs git, which starts any program this repository's settings name, with everything your user account can do. Only continue if you trust this project."), "Trust Project & Compact"),
-            Asking::Compact => ("Compact Repository", String::from("Let go of everything no branch or tag refers to any more? What was rewritten can't be put back after this."), "Compact"),
-            Asking::Push => ("Force Push", String::from(FORCE_PUSH_ASKED), "Force Push"),
+            Asking::Remove => ("Remove from History", format!("Take {} out of every commit of every local branch and tag of {called}? Their files stay on disk, untracked. This rewrites history.", chosen.join(", ")), "Remove"),
+            Asking::Squash => ("Start History Again", format!("Make {branch} in {called} one commit holding its files now? Its history before is let go once compacted. This rewrites history."), "Start Again"),
+            Asking::Compact if !trusted => ("Compact Repository", format!("Let go of everything in {called} no branch or tag refers to any more? What was rewritten can't be put back after this. This runs git, which starts any program this repository's settings name, with everything your user account can do. Only continue if you trust this project."), "Trust Project & Compact"),
+            Asking::Compact => ("Compact Repository", format!("Let go of everything in {called} no branch or tag refers to any more? What was rewritten can't be put back after this."), "Compact"),
+            Asking::Push => ("Force Push", force_push_asked(&called), "Force Push"),
         };
         if let Some(yes) = ui.confirm_dialog(&mut open, title, &text, act, "Cancel") {
             if yes {
@@ -369,6 +375,14 @@ mod tests {
         h.click(Role::Button, "Force Push").steps(2);
         h.get(Role::AlertDialog, "Force Push");
         assert!(h.tree().dump().contains("are lost from it"), "{}", h.tree().dump());
+        // Each names the repo, and the branch, it's about (2026-12-28)
+        for (asking, says) in [(Asking::Push, "tag of ui over origin's"), (Asking::Squash, "Make main in ui one commit"), (Asking::Compact, "everything in ui no branch")] {
+            let tab = std::rc::Rc::new(std::cell::RefCell::new(Maintenance { asking: Some(asking), branch: Some(String::from("main")), ..Maintenance::default() }));
+            let (app, wake): (_, Arc<dyn Fn() + Send + Sync>) = (app.clone(), Arc::new(|| {}));
+            let mut h = Harness::new(move |ui| tab.borrow_mut().ask_ui(ui, &app, &wake, "libs/ui"));
+            h.set_size(fabric_ui::vec2(1200.0, 1200.0)).steps(2);
+            assert!(h.tree().dump().contains(says), "{says}: {}", h.tree().dump());
+        }
     }
 
     /// The tab lists what takes the room, and a file ticked and removed (asked first) is in no commit after.

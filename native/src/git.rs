@@ -513,6 +513,11 @@ pub fn repo_name(repo: &str) -> String {
     }
 }
 
+/// A repo's name in a question: the project's for its own.
+pub fn repo_called(app: &AppCtx, repo: &str) -> String {
+    if repo.is_empty() { crate::trust::project_name(app) } else { repo_name(repo) }
+}
+
 /// One project's git status (`project-git-status`) or CI result (`project-ci-status`), as the services send each
 /// while reading them all: which of the two, the project's path, and the value.
 pub fn project_status_event(event: &str, payload: &Value) -> Option<(bool, String, Value)> {
@@ -1652,6 +1657,7 @@ impl Git {
                 Tab::Maintenance => {
                     let repo = self.repo.clone().unwrap_or_default();
                     let (app, wake) = (self.app.clone(), self.wake.clone());
+                    self.maintenance.branch = self.branch_now();
                     self.maintenance.ui(child, &app, &wake, &repo);
                     if std::mem::take(&mut self.maintenance.rewritten) {
                         self.refresh();
@@ -2018,18 +2024,32 @@ impl Git {
     }
 
     /// What's being confirmed, with Cancel on the left and the action on the right.
+    /// The branch checked out, as last read.
+    fn branch_now(&self) -> Option<String> {
+        self.remote.as_ref()?.as_ref().ok()?["branch"].as_str().filter(|b| !b.is_empty()).map(String::from)
+    }
+
     fn confirm_ui(&mut self, ui: &mut Ui) {
         let Some(what) = self.confirm.clone() else {
             return;
         };
+        // (Named, so what's about to change is seen: 2026-12-28, they said "this repository" and "the current branch")
+        let repo = repo_called(&self.app, self.repo.as_deref().unwrap_or_default());
+        let branch = self.branch_now();
         let (question, warning, action) = match &what {
             Confirm::RevertAll => (
-                String::from("Discard all uncommitted changes in this repository?"),
+                match &branch {
+                    Some(branch) => format!("Discard all uncommitted changes in {repo}, on {branch}?"),
+                    None => format!("Discard all uncommitted changes in {repo}?"),
+                },
                 String::from("This can't be undone. Every changed tracked file and every new file is reverted or deleted. Files you always leave out of commits, and other repositories inside this one, are kept."),
                 "Revert All",
             ),
             Confirm::ForcePull => (
-                String::from("Pull and overwrite all local changes?"),
+                match &branch {
+                    Some(branch) => format!("Pull {branch} in {repo} and overwrite all of its local changes?"),
+                    None => format!("Pull {repo} and overwrite all of its local changes?"),
+                },
                 force_pull_warning(self.remote.as_ref().and_then(|r| r.as_ref().ok())),
                 "Overwrite",
             ),
@@ -2208,7 +2228,7 @@ impl Git {
             // Asked in a dialog: Cancel at the left, the action at the right
             let mut open = true;
             let answer = crate::layout::DialogForm::new("Trust This Project?", &[crate::widgets::Action::new("Trust Project and Commit", "primary")]).width(520.0).show(ui, &mut open, |ui| {
-                ui.wrapped_label("Run Before Commit runs a script from this project, which can do anything your user account can. Only trust a project you know.");
+                ui.wrapped_label(&format!("Run Before Commit runs a script from {}, which can do anything your user account can. Only trust a project you know.", crate::trust::project_name(&self.app)));
             });
             if answer.cancelled {
                 self.trust = false;
@@ -3227,7 +3247,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let git = Rc::new(RefCell::new(Git::new(app, Arc::new(|| {}))));
-        git.borrow_mut().remote = Some(Ok(json!({ "hasUpstream": true, "ahead": 2, "behind": 1 })));
+        git.borrow_mut().remote = Some(Ok(json!({ "branch": "main", "hasUpstream": true, "ahead": 2, "behind": 1 })));
+        git.borrow_mut().repo = Some(String::from("libs/ui"));
         git.borrow_mut().confirm = Some(Confirm::ForcePull);
         let drawn = git.clone();
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().confirm_ui(ui));
@@ -3237,6 +3258,12 @@ mod tests {
         let dump = harness.tree().dump();
         assert!(dump.contains("The branch's 2 commits not pushed are dropped from it too"), "{dump}");
         assert!(dump.contains("Every uncommitted change to a tracked file is discarded"), "{dump}");
+        // Every question names the repo and branch it's about (2026-12-28)
+        harness.steps(2);
+        harness.get_label("Pull main in ui and overwrite all of its local changes?");
+        git.borrow_mut().confirm = Some(Confirm::RevertAll);
+        harness.steps(2);
+        harness.get_label("Discard all uncommitted changes in ui, on main?");
     }
 
     /// Choosing another repo chooses its own Run Before Commit at once: until the project's scripts were listed, a

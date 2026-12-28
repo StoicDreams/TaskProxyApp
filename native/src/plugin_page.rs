@@ -388,11 +388,68 @@ enum Ctx {
 }
 
 /// An action to run, from what was clicked this frame.
+#[derive(Debug)]
 struct Run {
     action: Value,
     form: Option<Map<String, Value>>,
     ctx: Ctx,
     trigger: String,
+}
+
+impl Run {
+    /// What's asked before it runs, if anything: `confirmForm` with the form's values as typed in place of its
+    /// `{field}`s, else `confirm`.
+    fn question(&self) -> Option<String> {
+        let text = |key: &str| self.action[key].as_str().filter(|q| !q.is_empty());
+        match (text("confirmForm"), &self.form) {
+            (Some(template), Some(form)) => Some(filled(template, form)),
+            _ => text("confirm").map(String::from),
+        }
+    }
+
+    /// The branch it creates, when that's what it does: as typed in its form, else as the plugin named it.
+    fn new_branch(&self) -> Option<String> {
+        let host = &self.action["host"];
+        if host["type"] != "git.createBranch" {
+            return None;
+        }
+        let name = self.form.as_ref().and_then(|form| form.get("name")).unwrap_or(&host["name"]);
+        Some(name.as_str().unwrap_or_default().trim().to_string())
+    }
+}
+
+/// `template` with each `{field}` the form has replaced by its value, once: braces in a value stay as typed.
+fn filled(template: &str, form: &Map<String, Value>) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let value = rest.find('}').and_then(|end| Some((end, form.get(&rest[1..end])?)));
+        match value {
+            Some((end, value)) => {
+                match value {
+                    Value::String(text) => out.push_str(text.trim()),
+                    Value::Null => {}
+                    other => out.push_str(&other.to_string()),
+                }
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
+}
+
+/// What creating the branch `name` asks, with the branch checked out now (None when none is, or it can't be read).
+fn branch_question(name: &str, from: Option<&str>) -> String {
+    match from {
+        Some(from) => format!("Create the branch {name} from {from} and switch to it?"),
+        None => format!("Create the branch {name} from the commit checked out now and switch to it?"),
+    }
 }
 
 /// A form's values as typed, what it was drawn with, and the mentions picked in its fields.
@@ -435,6 +492,8 @@ enum Incoming {
     Options { result: Result<Value, String>, owner: String, anchor: Rect, current: String, pick: Pick, at: String },
     Suggested { result: Result<Value, String>, ask: u64, form: String, field: String, anchor: Rect },
     Copied(String, Result<Value, String>),
+    /// The branch checked out as `run` asked to create one, for its question.
+    CheckedOut { run: Run, branch: Option<String>, at: String },
     /// A link in a markdown node (by its path) that couldn't be opened, and why.
     NotOpened(String, String),
     /// A section's, panel's, the split's or the side page's state saved (save `save` of the plugin's `key`), or why it
@@ -1046,6 +1105,11 @@ impl PluginPage {
                         }
                     }
                 }
+                Incoming::CheckedOut { run, branch, at } => {
+                    if at == self.here() && self.confirm.is_none() {
+                        self.confirm = Some((branch_question(&run.new_branch().unwrap_or_default(), branch.as_deref()), run));
+                    }
+                }
                 Incoming::Copied(trigger, result) => {
                     self.notes.insert(
                         trigger,
@@ -1138,10 +1202,23 @@ impl PluginPage {
         if self.running {
             return;
         }
-        if let Some(question) = run.action["confirm"].as_str().filter(|q| !q.is_empty())
-            && self.confirm.is_none()
+        if self.confirm.is_none()
+            && let Some(question) = run.question()
         {
-            self.confirm = Some((question.to_string(), run));
+            // A new branch is asked about by its name as typed and the branch it starts from, read now, whatever the
+            // plugin's question says (2026-12-28: it asked to "create this branch from the current branch")
+            if run.new_branch().is_some() {
+                let (app, inbox, wake, at) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.here());
+                taskproxy::app::spawn_blocking(move || {
+                    let branch = taskproxy::shell_view::checked_out_branch(&app).map(|(_, branch)| branch);
+                    if let Ok(mut inbox) = inbox.lock() {
+                        inbox.push(Incoming::CheckedOut { run, branch, at });
+                    }
+                    wake();
+                });
+                return;
+            }
+            self.confirm = Some((question, run));
             return;
         }
         self.notes.remove(&run.trigger);
@@ -1395,10 +1472,12 @@ impl PluginPage {
                 self.menu = None;
             }
         }
-        if let Some((question, _)) = &self.confirm {
+        if let Some((question, run)) = &self.confirm {
             let question = question.clone();
             let mut open = true;
-            let form = crate::layout::DialogForm::new("Confirm", &[crate::widgets::Action::new("Confirm", "primary")]).width(480.0).show(ui, &mut open, |ui| {
+            // (Named for what it does, as every other question's dialog and button are)
+            let act = run.action["label"].as_str().filter(|l| !l.trim().is_empty()).unwrap_or("Confirm").to_string();
+            let form = crate::layout::DialogForm::new(&act, &[crate::widgets::Action::new(&act, "primary")]).width(480.0).show(ui, &mut open, |ui| {
                 ui.wrapped_label(&question);
             });
             let answer = if form.pressed == Some(0) { Some(true) } else { form.cancelled.then_some(false) };
@@ -1407,6 +1486,7 @@ impl PluginPage {
                 if answer == Some(true) {
                     let mut action = run.action;
                     action["confirm"] = Value::Null;
+                    action["confirmForm"] = Value::Null;
                     runs.push(Run { action, ..run });
                 }
             }
@@ -2964,6 +3044,63 @@ mod tests {
         assert!(harness.query(Role::Link, "Reporter").is_none(), "a label with nothing to do isn't a link");
         harness.click(Role::Link, "Comment").step();
         assert_eq!(page.borrow().started, vec![String::from("p/1/label")]);
+    }
+
+    #[test]
+    fn a_question_is_filled_with_the_forms_values_as_typed() {
+        let form = Map::from_iter([(String::from("ref"), json!(" {tag} ")), (String::from("tag"), json!("v2")), (String::from("draft"), json!(true))]);
+        assert_eq!(filled("Run {name} on {ref}, {tag}, {draft}, {", &form), "Run {name} on {tag}, v2, true, {");
+        let run = |action: Value, form| Run { action, form, ctx: Ctx::Page, trigger: String::new() };
+        let both = json!({ "confirm": "Create this?", "confirmForm": "Create {tag}?" });
+        assert_eq!(run(both.clone(), Some(form)).question().as_deref(), Some("Create v2?"));
+        assert_eq!(run(both, None).question().as_deref(), Some("Create this?"));
+        assert_eq!(run(json!({ "confirm": "" }), None).question(), None);
+        assert_eq!(branch_question("P-1", None), "Create the branch P-1 from the commit checked out now and switch to it?");
+    }
+
+    /// Creating a branch asks naming it as typed and the branch it starts from, whatever the plugin asks (2026-12-28:
+    /// "Create this branch from the current branch and switch to it?").
+    #[tokio::test(flavor = "multi_thread")]
+    async fn creating_a_branch_asks_with_its_name_and_the_branch_it_starts_from() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("README.md"), "hi").unwrap();
+        crate::repo_setup::TEST.init(&root).unwrap();
+        crate::repo_setup::TEST.commit_all(&root, "Start").unwrap();
+        let from = git2::Repository::open(&root).unwrap().head().unwrap().shorthand().unwrap().to_string();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut page = page.borrow_mut();
+            page.plugin = String::from("jira");
+            page.page = String::from("issue");
+            page.shown = Some(Ok(std::rc::Rc::new(json!({
+                "type": "form",
+                "inline": true,
+                "fields": [{ "name": "name", "label": "Branch name", "kind": "text", "value": "erik/P-1" }],
+                "submit": { "id": "", "label": "Create branch", "confirm": "Create this branch from the current branch and switch to it?", "host": { "type": "git.createBranch", "name": "erik/P-1" } },
+            }))));
+        }
+        let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| { drawn.borrow_mut().ui(ui, &mut plugins); });
+        harness.set_size(vec2(1200.0, 700.0)).step();
+        harness.focus(Role::TextInput, "Branch name");
+        harness.press(fabric_ui::Key::End).type_text("-fix").step();
+        harness.click(Role::Button, "Create branch").step();
+        let started = std::time::Instant::now();
+        while page.borrow().confirm.is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "never asked");
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        harness.steps(2);
+        harness.get_label(&format!("Create the branch erik/P-1-fix from {from} and switch to it?"));
+        harness.get(Role::Dialog, "Create branch");
     }
 
     /// A plugin's Start Timer (the `timer.start` host action) starts the header's timer on its ticket.

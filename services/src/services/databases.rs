@@ -28,7 +28,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 mod drivers;
+mod import;
 mod variables;
+pub(crate) use import::password_patch;
+pub use import::{OtherConnection, Others, PasswordHere, databases_others};
 pub use variables::{SqlVariable, fill_declared, sql_variables};
 
 /// Where a project lists its database connections.

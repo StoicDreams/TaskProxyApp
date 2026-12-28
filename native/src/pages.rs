@@ -2132,15 +2132,21 @@ impl Pages {
         }
     }
 
+    /// The page's title, for a question about it.
+    fn called(&self) -> String {
+        self.loaded.as_ref().map(|l| l.now.title.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| String::from("This page"))
+    }
+
     /// Revert This Page?, asked before the page's unsaved changes are discarded, since they can't be brought back.
     fn revert_ui(&mut self, ui: &mut Ui) {
         if !self.ask_revert {
             return;
         }
+        let page = self.called();
         let mut open = true;
         let mut revert = false;
         ui.dialog(&mut open, "Revert This Page?", |ui| {
-            ui.wrapped_label("Every change to this page that isn't saved is discarded, and the page shows as it is saved.");
+            ui.wrapped_label(&format!("Discard every change to {page} that isn't saved? It shows as it is saved."));
             let (keep, go) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Keep Changes"), &[crate::widgets::Action::new("Revert", "warning")]);
             if keep {
                 self.ask_revert = false;
@@ -2161,10 +2167,11 @@ impl Pages {
     /// for later, or save them and go.
     fn leave_ui(&mut self, ui: &mut Ui) {
         let Some(leave) = self.leave.clone() else { return };
+        let page = self.called();
         let mut open = true;
         let (mut stay, mut without, mut save) = (false, false, false);
         ui.dialog(&mut open, "Unsaved Changes", |ui| {
-            ui.wrapped_label("This page has changes that aren't saved. Save them before leaving?");
+            ui.wrapped_label(&format!("{page} has changes that aren't saved. Save them before leaving?"));
             ui.wrapped_label("Leaving without saving keeps them here, unsaved, for when you come back.");
             if let Some(err) = &leave.error {
                 crate::widgets::alert(ui, err, "danger", false);

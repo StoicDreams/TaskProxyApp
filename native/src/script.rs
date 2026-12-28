@@ -185,6 +185,16 @@ pub fn command(
     parts.join(" ")
 }
 
+/// `command` in Proxy Terminal's own language, for a script it runs, to paste into it: as it is when it can't be
+/// translated.
+pub fn proxy_command(command: &str) -> String {
+    match taskproxy::shell_view::to_proxy(command) {
+        // (Without the line marking a file to run with PowerShell's behaviors)
+        Ok(text) => text.lines().filter(|line| !line.starts_with('#')).collect::<Vec<_>>().join("\n").trim().to_string(),
+        Err(_) => command.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +205,13 @@ mod tests {
             .into_iter()
             .map(|param| (param.name, param.switch))
             .collect()
+    }
+
+    #[test]
+    fn a_command_is_put_in_proxy_terminals_language() {
+        let shown = proxy_command("& './tools/greet.ps1' -Name 'Erik' -Loud");
+        assert!(shown.contains("./tools/greet.ps1") && !shown.starts_with(['&', '#']) && !shown.contains('\n'), "{shown}");
+        assert_eq!(proxy_command("Get-AzVM"), "Get-AzVM");
     }
 
     #[test]
