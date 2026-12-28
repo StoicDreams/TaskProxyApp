@@ -49,6 +49,24 @@ pub enum Io {
     Piped,
 }
 
+/// Has `command` start as a program of its own: in no terminal, console or session of this one's, and printing
+/// nowhere, so closing the terminal this one was started from doesn't end it (nor its next print fail).
+pub fn on_its_own(command: &mut std::process::Command) {
+    use std::process::Stdio;
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    // SAFETY: setsid is safe to call between fork and exec, and touches nothing of this process
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, || if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
+    }
+    #[cfg(windows)]
+    {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        std::os::windows::process::CommandExt::creation_flags(command, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
 /// A program to start: what, with what, where, and how it ends.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Spec {

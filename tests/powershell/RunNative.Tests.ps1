@@ -67,7 +67,7 @@ Describe 'RunNative.ps1' {
         Mock Start-Process {
             $script:asked = $ArgumentList
             $done = [pscustomobject]@{ Handle = 0; ExitCode = 0 }
-            $done | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($wait) $true } -PassThru
+            $done | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { } -PassThru
         }
         Start-App
         $script:asked | Should -Be @('--replace', '--backend', 'winit')

@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy"
-version = "0.4.49"
+version = "0.4.50"
 description = "Stoic Dreams Task Proxy"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",

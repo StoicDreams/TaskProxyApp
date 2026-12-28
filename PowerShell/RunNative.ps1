@@ -12,8 +12,8 @@ for an hour where a retry links in seconds) is stopped and tried once more.
 
 The app is closed as its window would be: it saves first, then opens the new build itself. So this can be run in Task
 Proxy's own Terminals too: it builds, and the app closes (ending this script with it) and opens again. Run there, it
-doesn't watch: run it again for the next build. Elsewhere, press Ctrl+C to stop watching; the app keeps running until
-closed.
+doesn't watch: run it again for the next build. Elsewhere, press Ctrl+C to stop watching. The app opened is on its own:
+it keeps running when this script ends or its terminal closes.
 
 .PARAMETER Backend
 The window to run on Linux: gtk (the default) or winit.
@@ -141,8 +141,9 @@ function Start-App {
     Write-Step 'Opening the native app, in place of the one running.' 'Green'
     $started = Start-Process -FilePath (Get-Runnable $binary $IsWindows) -ArgumentList $arguments -WorkingDirectory ([WildcardPattern]::Escape($native)) -PassThru
     $handle = $started.Handle  # (Kept, so the exit code can be read on Windows)
-    # (It ends once the app running has closed; with none running, it's the app, and stays)
-    if ($started.WaitForExit(5000) -and $started.ExitCode -ne 0) { Write-Step 'The new app did not open: see above.' 'Yellow' }
+    # (It ends once the app running has closed, which can take it a minute, or at once with none running)
+    $null = $started.WaitForExit()
+    if ($started.ExitCode -ne 0) { Write-Step 'The new app did not open: see above.' 'Yellow' }
 }
 
 if (-not (Build-Latest)) { exit 1 }

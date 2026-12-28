@@ -163,6 +163,33 @@ mod tests {
         assert_eq!(ended.status.code(), Some(7), "{}", String::from_utf8_lossy(&ended.stdout));
     }
 
+    /// Says which session it's in, to the file named. (Run in a process of its own by the test after it.)
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by a_program_on_its_own_is_in_no_terminal_of_this_ones"]
+    fn says_its_session() {
+        let Ok(file) = std::env::var("SAY_SESSION_IN") else { return };
+        // SAFETY: both only read this process's ids
+        let ids = unsafe { (libc::getpid(), libc::getsid(0)) };
+        std::fs::write(file, format!("{} {}", ids.0, ids.1)).unwrap();
+    }
+
+    /// A program started on its own leads a session of its own, so the terminal this one is in, closing, doesn't end
+    /// it (2026-12-28: a new build of the app ended with the terminal the first was started from).
+    #[cfg(unix)]
+    #[test]
+    fn a_program_on_its_own_is_in_no_terminal_of_this_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = dir.path().join("said");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["lifecycle::tests::says_its_session", "--exact", "--ignored"]).env("SAY_SESSION_IN", &said);
+        crate::os::on_its_own(&mut command);
+        let mut child = command.spawn().unwrap();
+        let id = child.id();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(said).unwrap(), format!("{id} {id}"));
+    }
+
     fn set_region(app: &AppCtx, region: &str) -> TaskProxyData {
         let mut data = app.state::<SharedAppData>().lock().unwrap();
         data.is_saved = true;

@@ -190,14 +190,12 @@ fn main() {
         unsafe { std::env::remove_var(single::REPLACES) };
     }
     // (Started by RunNative.ps1 with a new build: the copy running closes and opens it. Never by the copy it opens)
-    let mut replacing = replacing;
     if !replacing
         && std::env::args().any(|arg| arg == single::REPLACE)
         && let Ok(dir) = &dir
     {
         match single::started_to_replace(dir) {
-            Ok(Some(wait)) => replacing = wait,
-            Ok(None) => return,
+            Ok(()) => return,
             Err(err) => {
                 eprintln!("{err}");
                 std::process::exit(1);

@@ -170,17 +170,18 @@ pub fn replace(dir: &Path, next: &Next, wait: Duration) -> Replaced {
     Replaced::Closed
 }
 
-/// Started with `--replace`: whether this copy goes on to run, waiting for the one running first (Some(true)) or not
-/// (Some(false)); None when it's done, as the copy running opens this build.
-pub fn started_to_replace(dir: &Path) -> Result<Option<bool>, String> {
+/// Started with `--replace`: this build is opened in place of the copy running, by that copy, or by this one when none
+/// runs or the one that does is too old to. Either way it's a program of its own, and this copy ends: the build opened
+/// ended with the terminal the script ran in, or the one the copy before it was started from (2026-12-28).
+pub fn started_to_replace(dir: &Path) -> Result<(), String> {
     let next = Next { program: std::env::current_exe().map_err(|err| err.to_string())?, args: args_without_replace(std::env::args()) };
     match replace(dir, &next, CLOSE_WAIT) {
-        Replaced::NoneRuns => Ok(Some(false)),
-        Replaced::Closed => Ok(None),
+        Replaced::NoneRuns => open(&next),
+        Replaced::Closed => Ok(()),
         Replaced::StillRuns => Err(String::from("The Task Proxy running didn't close. Close it, then run this again.")),
         Replaced::CantBeAsked => {
             println!("The Task Proxy running is too old to close itself: close it within a minute, and this one opens.");
-            Ok(Some(true))
+            open(&next)
         }
     }
 }
@@ -219,12 +220,20 @@ fn take_next(dir: &Path) -> Option<Next> {
 /// Opens what `hear` was asked to, as this copy ends: the last thing it does, so nothing it ends takes it along.
 pub fn open_next() {
     let Some(next) = NEXT.lock().ok().and_then(|mut next| next.take()) else { return };
-    if let Err(err) = command_for(&next, &taskproxy::os::process().host_env()).spawn() {
-        eprintln!("{} couldn't be opened: {err}", next.program.display());
+    if let Err(err) = open(&next) {
+        eprintln!("{err}");
     }
 }
 
+/// Opens `next` as a program of its own.
+fn open(next: &Next) -> Result<(), String> {
+    let mut command = command_for(next, &taskproxy::os::process().host_env());
+    taskproxy::os::on_its_own(&mut command);
+    command.spawn().map(|_| ()).map_err(|err| format!("{} couldn't be opened: {err}", next.program.display()))
+}
+
 /// How `next` is started: with the computer's own environment, and told it replaces this copy, so it waits for its end.
+/// In its own folder: this copy's may be inside an AppImage, which goes away with it.
 fn command_for(next: &Next, host_env: &[(String, Option<String>)]) -> std::process::Command {
     let mut command = std::process::Command::new(&next.program);
     command.args(&next.args);
@@ -234,7 +243,12 @@ fn command_for(next: &Next, host_env: &[(String, Option<String>)]) -> std::proce
             None => command.env_remove(name),
         };
     }
+    // (Those of the script it may be started by: `script_api`)
+    command.env_remove("TASKPROXY_URL").env_remove("TASKPROXY_RUN");
     command.env(REPLACES, "1");
+    if let Some(folder) = next.program.parent().filter(|folder| folder.is_dir()) {
+        command.current_dir(folder);
+    }
     command
 }
 
@@ -400,7 +414,7 @@ mod tests {
         assert_eq!(args, ["--backend", "gtk"]);
         let command = command_for(&Next { program: PathBuf::from("/build/new"), args }, &[(String::from("APPDIR"), None)]);
         let env: Vec<_> = command.get_envs().map(|(name, value)| (name.to_str().unwrap(), value.and_then(|v| v.to_str()))).collect();
-        assert_eq!(env, [("APPDIR", None), (REPLACES, Some("1"))]);
+        assert_eq!(env, [("APPDIR", None), (REPLACES, Some("1")), ("TASKPROXY_RUN", None), ("TASKPROXY_URL", None)]);
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["--backend", "gtk"]);
     }
 
