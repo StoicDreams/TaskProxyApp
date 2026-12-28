@@ -4,7 +4,8 @@
 //! than through the system's file events, which differ on each platform.
 //!
 //! The files open in Files are looked at with it, wherever in the project they are, so one changed elsewhere shows as it
-//! is now without the window losing focus (`open-files-changed`).
+//! is now without the window losing focus (`open-files-changed`). So is what's checked out in the repo each Git
+//! Controller shows, so a branch made by a plugin, a terminal or another git app shows there (`git-head-changed`).
 
 use crate::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -30,6 +31,74 @@ pub(crate) fn set_open_files(app: &AppCtx, screen: u64, files: Vec<String>) {
         } else {
             open.insert(screen, files);
         }
+    }
+}
+
+/// The event saying that what's checked out in a repo a Git Controller shows changed: another branch, or its commit.
+pub(crate) const HEAD_CHANGED: &str = "git-head-changed";
+
+/// A repo a Git Controller shows: its folder, its name in the project, and what was checked out when last looked at
+/// (None: not looked at yet).
+#[derive(Clone)]
+struct ShownRepo {
+    folder: PathBuf,
+    repo: String,
+    head: Option<String>,
+}
+
+/// The repo each Git Controller shows, by the screen's event listener.
+#[derive(Default)]
+pub(crate) struct ShownRepos(Mutex<HashMap<u64, ShownRepo>>);
+
+/// Says which repo the Git Controller with event listener `screen` shows (none: it has gone). What's checked out is
+/// read at once, off this thread, for the looks after to compare with.
+pub(crate) fn set_shown_repo(app: &AppCtx, screen: u64, shown: Option<(PathBuf, String)>) {
+    {
+        let state = app.state::<ShownRepos>();
+        let Ok(mut repos) = state.0.lock() else { return };
+        match shown {
+            None => {
+                repos.remove(&screen);
+                return;
+            }
+            Some((folder, repo)) => repos.insert(screen, ShownRepo { folder, repo, head: None }),
+        };
+    }
+    let app = app.clone();
+    crate::app::spawn(async move { look_at_heads(&app).await });
+}
+
+/// What's checked out in the repo at `folder`: its branch, that branch's commit, and the commit of the branch it
+/// tracks, as last fetched. None when it can't be read, as while git is writing it.
+fn head_of(folder: &Path) -> Option<String> {
+    let repository = crate::common::open_repo(folder).ok()?;
+    let head = repository.find_reference("HEAD").ok()?;
+    let branch = head.symbolic_target().ok().flatten().unwrap_or_default().to_string();
+    let commit = head.resolve().ok().and_then(|at| at.target());
+    let upstream = repository.branch_upstream_name(&branch).ok().and_then(|name| repository.refname_to_id(name.as_str().ok()?).ok());
+    Some(format!("{branch} {commit:?} {upstream:?}"))
+}
+
+/// One look at the repos Git Controllers show: each with something else checked out than at the look before is sent.
+async fn look_at_heads(app: &AppCtx) {
+    let shown: Vec<(u64, ShownRepo)> = match app.state::<ShownRepos>().0.lock() {
+        Ok(repos) if !repos.is_empty() => repos.iter().map(|(screen, repo)| (*screen, repo.clone())).collect(),
+        _ => return,
+    };
+    let read = task::spawn_blocking(move || shown.into_iter().filter_map(|(screen, repo)| head_of(&repo.folder).map(|head| (screen, repo, head))).collect::<Vec<_>>()).await;
+    let mut changed = BTreeSet::new();
+    if let Ok(mut repos) = app.state::<ShownRepos>().0.lock() {
+        for (screen, was, head) in read.unwrap_or_default() {
+            // (Another repo chosen while this one was read, or a look at the same time that finished first: left alone)
+            let Some(repo) = repos.get_mut(&screen).filter(|repo| repo.folder == was.folder && repo.head == was.head) else { continue };
+            if repo.head.as_ref().is_some_and(|before| *before != head) {
+                changed.insert(repo.repo.clone());
+            }
+            repo.head = Some(head);
+        }
+    }
+    for repo in changed {
+        crate::events::send(app, HEAD_CHANGED, serde_json::json!({ "repo": repo }));
     }
 }
 
@@ -107,6 +176,7 @@ pub(crate) async fn watch(app: AppCtx) {
         sleep(EVERY).await;
         look(&app, &mut last).await;
         look_at_open(&app, &mut last_open).await;
+        look_at_heads(&app).await;
     }
 }
 
@@ -265,6 +335,45 @@ mod tests {
         set_open_files(&app, 7, Vec::new());
         look_at_open(&app, &mut last).await;
         assert!(hear.try_recv().is_err(), "closed");
+    }
+
+    /// A branch made, a commit, and a fetch elsewhere are each told of once, for the repo shown, until its screen goes.
+    #[tokio::test]
+    async fn another_branch_or_commit_checked_out_elsewhere_is_told_of_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        let repository = git2::Repository::init(&root).unwrap();
+        let who = git2::Signature::now("Test", "test@example.com").unwrap();
+        let commit = |text: &str| {
+            let tree = repository.find_tree(repository.index().unwrap().write_tree().unwrap()).unwrap();
+            let parent = repository.head().ok().and_then(|head| head.peel_to_commit().ok());
+            repository.commit(Some("HEAD"), &who, &who, text, &tree, &parent.iter().collect::<Vec<_>>()).unwrap()
+        };
+        commit("First");
+        let (heard, mut hear) = tokio::sync::mpsc::unbounded_channel();
+        crate::events::listen(&app, move |event, payload| {
+            if event == HEAD_CHANGED {
+                let _ = heard.send(payload.clone());
+            }
+        });
+        // (As `set_shown_repo` adds it, looked at here rather than on a thread of its own)
+        app.state::<ShownRepos>().0.lock().unwrap().insert(7, ShownRepo { folder: root.clone(), repo: "sub".into(), head: None });
+        look_at_heads(&app).await;
+        look_at_heads(&app).await;
+        assert!(hear.try_recv().is_err(), "nothing changed since it was shown");
+        crate::services::git_controller::create_branch(&repository, "feature", "").unwrap();
+        look_at_heads(&app).await;
+        assert_eq!(hear.try_recv().unwrap(), serde_json::json!({ "repo": "sub" }), "a branch at the same commit");
+        look_at_heads(&app).await;
+        assert!(hear.try_recv().is_err(), "told of once");
+        commit("Second");
+        look_at_heads(&app).await;
+        assert!(hear.try_recv().is_ok(), "a commit");
+        set_shown_repo(&app, 7, None);
+        commit("Third");
+        look_at_heads(&app).await;
+        assert!(hear.try_recv().is_err(), "its screen has gone");
     }
 
     #[tokio::test]

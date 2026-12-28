@@ -1891,10 +1891,7 @@ impl Pages {
         let mut run = false;
         ui.dialog(&mut open, "Run Script From This Project?", |ui| {
             ui.wrapped_label(&format!("This script comes from the files in {path} and can do anything your user account can do. Only continue if you trust this project."));
-            let mut shown = script.clone();
-            ui.scroll_area("trust-script", 240.0, |ui| {
-                ui.add_enabled(false, |ui| ui.text_edit_multiline(&mut shown, "The script", 6));
-            });
+            ui.text_view(&script, "The script", fabric_ui::widgets::TextBoxOptions { rows: 10, most: 480.0, ..Default::default() });
             let (cancel, trust) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Trust Project & Run", "primary")]);
             if cancel {
                 self.ask_trust = None;

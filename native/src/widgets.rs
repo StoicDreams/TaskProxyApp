@@ -965,6 +965,12 @@ pub const PAPER_INK: u32 = 0x101010;
 /// page's line for none), under a bar in that colour naming it when `label` is given. `hint` names it to a screen
 /// reader and shows while it's empty.
 pub fn message_field(ui: &mut Ui, text: &mut String, label: Option<&str>, hint: &str, rows: usize, theme: &str) -> Response {
+    message_box(ui, text, label, hint, fabric_ui::widgets::TextBoxOptions { rows, ..Default::default() }, theme)
+}
+
+/// `message_field` with the box `options` say (such as the tallest it gets, for one with buttons under it to keep in
+/// view).
+pub fn message_box(ui: &mut Ui, text: &mut String, label: Option<&str>, hint: &str, options: fabric_ui::widgets::TextBoxOptions, theme: &str) -> Response {
     let frame = color(ui, theme);
     if let (Some(label), Some((bg, ink))) = (label, filled(ui, theme)) {
         let bar = ui.allocate(vec2(ui.available_width(), ui.theme().row_height));
@@ -986,7 +992,7 @@ pub fn message_field(ui: &mut Ui, text: &mut String, label: Option<&str>, hint: 
         t.field_border_focused = hex(0x0b78ce);
         t.selection = hex(0x0b78ce).alpha(0.35);
     }
-    let r = ui.text_edit_multiline(text, hint, rows);
+    let r = ui.text_box(text, hint, options);
     ui.ctx().theme = saved;
     r
 }
@@ -1261,16 +1267,21 @@ const FIELD_CHARS: usize = 10;
 /// adds a line, for an address or a note); without, one line.
 pub fn growing_field(ui: &mut Ui, text: &mut String, hint: &str, full: bool, lines: bool) -> Response {
     let theme = ui.theme().clone();
-    let rows = if lines { text.split('\n').count().clamp(1, 8) } else { 1 };
     let least = ui.layout_text(&"0".repeat(FIELD_CHARS), theme.text_size, None).size.x;
     let widest = text.lines().map(|line| ui.layout_text(line, theme.text_size, None).size.x).fold(0.0, f32::max);
-    let line = ui.layout_text("Ag", theme.text_size, None).size.y;
     let room = (ui.max_rect().max.x - ui.max_rect().min.x).max(least);
+    if lines {
+        // (Its rows as they wrap in it, with the box's own button beside them)
+        let beside = ui.text_box_width(0.0);
+        let width = if full { room } else { ui.text_box_width(least.max(widest)).min(room) };
+        let line = ui.layout_text("Ag", theme.text_size, None).size.y;
+        let tall = ui.layout_text(text, theme.text_size, Some((width - beside).max(1.0))).size.y;
+        let rows = ((tall / line).round() as usize).clamp(1, 8);
+        return ui.text_box(text, hint, fabric_ui::widgets::TextBoxOptions { rows, width, ..Default::default() });
+    }
     let width = if full { room } else { (least.max(widest) + theme.button_padding.x * 2.0 + 4.0).min(room) };
-    let height = if lines { line * rows as f32 + theme.button_padding.y * 2.0 } else { theme.row_height };
-    let rect = ui.allocate(vec2(width, height));
-    let mut child = ui.child_ui(rect, fabric_ui::Direction::Vertical);
-    if lines { child.text_edit_multiline(text, hint, rows) } else { child.text_edit(text, hint) }
+    let rect = ui.allocate(vec2(width, theme.row_height));
+    ui.child_ui(rect, fabric_ui::Direction::Vertical).text_edit(text, hint)
 }
 
 /// A one-line text field as Web UI's `webui-input-text` draws one: its `label` before it and the field filling the

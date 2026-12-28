@@ -838,6 +838,19 @@ impl Settings {
         self.not_kept_ui(ui, "title-bar", &[crate::shell::TITLE_BAR_KEY]);
     }
 
+    /// How multi-line text boxes start (`look::TEXT_BOXES`): at a fixed height, dragged by their edge, or as tall as
+    /// their text.
+    pub(crate) fn text_boxes_ui(&mut self, ui: &mut Ui) {
+        use crate::look::{FIT, TEXT_BOXES};
+        ui.wrapped_label("How tall text boxes with more than one line start. The button in a box's top right corner switches that box.");
+        let mut at = usize::from(self.kept(TEXT_BOXES) == FIT);
+        if ui.segmented(&mut at, &["Fixed Height", "Fit the Text"]).changed() {
+            self.save(TEXT_BOXES, json!(if at == 1 { FIT } else { "fixed" }));
+        }
+        ui.wrapped_label(if at == 1 { "Boxes are as tall as their text, growing as you type." } else { "Boxes keep their height, with a scrollbar when the text is taller. Drag a box's bottom edge to change its height." });
+        self.not_kept_ui(ui, "text-boxes", &[TEXT_BOXES]);
+    }
+
     /// The tray icon's switch (`app-tray`, off until turned on), and why it isn't shown when it couldn't be. Only the
     /// computer's own window turns it on.
     pub(crate) fn tray_ui(&mut self, ui: &mut Ui) {
@@ -1180,6 +1193,31 @@ mod tests {
         until(&mut harness, &|| {
             taskproxy::shell_view::app_value(&app, "app-update-auto-check") == json!(true)
         });
+    }
+
+    /// The Text Boxes card's choice is kept, and boxes everywhere start that way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn how_text_boxes_start_is_kept_and_every_box_follows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut settings = Settings::new(app.clone(), Arc::new(|| {}));
+        let mut text = vec!["line"; 20].join("\n");
+        let mut harness = Harness::new(move |ui| {
+            crate::look::apply(ui, &app);
+            settings.text_boxes_ui(ui);
+            crate::widgets::message_field(ui, &mut text, None, "Message", 3, "");
+        });
+        harness.set_size(fabric_ui::vec2(500.0, 1200.0)).steps(2);
+        let tall = |h: &Harness<'_>| h.get(Role::MultilineTextInput, "Message").rect.height();
+        let fixed = tall(&harness);
+        harness.click_label("Fit the Text");
+        crate::ui::settle(&mut harness);
+        harness.steps(3);
+        assert!(tall(&harness) > fixed * 4.0, "{} from {fixed}", tall(&harness));
+        harness.click_label("Fixed Height");
+        crate::ui::settle(&mut harness);
+        harness.steps(3);
+        assert_eq!(tall(&harness), fixed);
     }
 
     /// Websites in Pages keeps the height chosen on its slider, and Reset goes back to the usual one.

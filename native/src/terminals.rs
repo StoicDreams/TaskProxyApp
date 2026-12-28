@@ -1694,10 +1694,7 @@ impl Terminals {
         let mut run = false;
         ui.dialog(&mut open, "Run Script From This Project?", |ui| {
             ui.wrapped_label(&format!("This script comes from the files in {path} and can do anything your user account can do. Only continue if you trust this project."));
-            let mut shown = request.run["scriptContent"].as_str().unwrap_or_default().to_string();
-            ui.scroll_area("trust-script", 240.0, |ui| {
-                ui.add_enabled(false, |ui| ui.text_edit_multiline(&mut shown, "The script", 6));
-            });
+            ui.text_view(request.run["scriptContent"].as_str().unwrap_or_default(), "The script", fabric_ui::widgets::TextBoxOptions { rows: 10, most: 480.0, ..Default::default() });
             let (cancel, trust) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Trust Project & Run", "primary")]);
             if cancel {
                 self.ask_trust = None;
@@ -1862,7 +1859,9 @@ impl Terminals {
         // The command it runs as, in a PowerShell block with Copy (empty with no script shown)
         self.code_block_ui(ui, &command);
         let rows = ((ui.available_height() / ui.theme().row_height) as usize).clamp(4, 40);
-        let edited = ui.add_enabled(editable, |ui| crate::widgets::message_field(ui, &mut self.runner.text, None, "Script", rows, ""));
+        // (It has the rest of the pane, which doesn't scroll: a longer script scrolls in its box)
+        let options = fabric_ui::widgets::TextBoxOptions { rows, most: ui.available_height().max(ui.theme().row_height * 4.0), read_only: !editable, ..Default::default() };
+        let edited = crate::widgets::message_box(ui, &mut self.runner.text, None, "Script", options, "");
         if edited.changed() && self.runner.key.as_ref().is_some_and(|k| k.1 == "live") {
             self.live = self.runner.text.clone();
         }

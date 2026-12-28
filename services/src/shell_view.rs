@@ -452,6 +452,17 @@ pub fn watch_open_files(app: &AppCtx, screen: u64, files: Vec<String>) {
     crate::services::project_watch::set_open_files(app, screen, files);
 }
 
+/// Says which of the open project's repos the Git Controller with event listener `screen` shows, so it's told
+/// (`git-head-changed`) when another branch or commit is checked out there, by anything. None: the screen has gone.
+pub fn watch_shown_repo(app: &AppCtx, screen: u64, repo: Option<&str>) {
+    let shown = repo.and_then(|repo| {
+        let project = app.try_state::<CurrentProject>()?;
+        let folder = crate::services::git_controller::get_repo_path(&project, repo).ok()?;
+        Some((folder, repo.to_string()))
+    });
+    crate::services::project_watch::set_shown_repo(app, screen, shown);
+}
+
 /// Where the open project's file or folder at `path` is on this computer, for dragging it into another app. Checked as
 /// Files' commands are: inside the project, never through a link out of it.
 pub fn project_file_path(app: &AppCtx, path: &str) -> Option<PathBuf> {

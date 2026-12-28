@@ -73,6 +73,13 @@ subtitle: ""
 - **What it holds**: The title bar runs along the window: the logo and project picker on the navigation's side, the favorite scripts, the page's title in the middle (click a project page's title to edit it), and the app's buttons at its right: Search, the environment, Check for Updates, Save, the screen saver, Feedback and Tools.
 - **Top or bottom**: Choose **Top** or **Bottom** in the **Title Bar** card, in Tools' **Settings** tool. It's along the bottom until you choose. Alerts pop up at the page's bottom right either way, above the title bar and the **Help** button, and beside the Tools drawer when that's open over the page. When the drawer leaves no room beside it, they wait until it closes; Tools' **Alerts** lists them meanwhile.
 
+<!-- tab: Text Boxes -->
+
+- **Two heights**: A text box with more than one line, whether you write in it or only read it, has a button in its top right corner. Off, the box keeps a fixed height: drag its bottom edge to change it (a double click puts it back), and a scrollbar shows when the text is taller. On, the box is as tall as its text, and grows as you type.
+- **From the keyboard**: Tab from the box reaches its button. Enter switches it, and Up and Down change a fixed box's height by a line.
+- **How boxes start**: The **Text Boxes** card, in Tools' **Settings** tool, chooses **Fixed Height** (until you choose) or **Fit the Text** for every box, in every project. A box you've switched with its button keeps your choice until Task Proxy closes.
+- **Where room is short**: A box with buttons under it that have to stay in view, such as a chat's message or a script in Terminals, stops growing before it covers them, and scrolls.
+
 <!-- tab: Websites in Pages -->
 
 - **Website height**: The **Websites in Pages** card, in Tools' **Settings** tool, sets how tall a website in a page is when its block doesn't give a height. It's 900 px until you choose, and applies to every project on this computer. **Reset** goes back to 900 px.

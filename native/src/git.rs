@@ -118,6 +118,8 @@ pub enum Confirm {
 }
 
 pub(super) enum Incoming {
+    /// Another branch or commit is checked out in this repo (`git-head-changed`).
+    HeadChanged(String),
     Repos(Result<Vec<String>, String>),
     RepoStatus(Value),
     /// Each of these is for the ask numbered `load`: an answer to an older ask than the newest is let go, since it
@@ -320,6 +322,7 @@ pub struct Git {
 
 impl Drop for Git {
     fn drop(&mut self) {
+        taskproxy::shell_view::watch_shown_repo(&self.app, self.listener, None);
         taskproxy::events::unlisten(&self.app, self.listener);
     }
 }
@@ -602,6 +605,7 @@ impl Git {
             taskproxy::events::listen(&app, move |event, payload| {
                 let item = match event {
                     "commit-jobs-changed" => Incoming::Jobs(payload.clone()),
+                    "git-head-changed" => Incoming::HeadChanged(payload["repo"].as_str().unwrap_or_default().to_string()),
                     // The messages changed by another screen or a plugin (`git.commitMessage`); this screen's own are
                     // what it has
                     "data-changed" if messages_changed(payload) => Incoming::Messages(payload["set"]["_gitCommitMessages"].clone()),
@@ -832,6 +836,7 @@ impl Git {
     /// Shows `repo`: its message, its changes, its remote and its branches.
     pub fn choose_repo(&mut self, repo: &str) {
         self.repo = Some(repo.to_string());
+        taskproxy::shell_view::watch_shown_repo(&self.app, self.listener, Some(repo));
         self.set_data(json!({ "selectedGitRepo": repo }));
         self.message = self.data("_gitCommitMessages")[repo]
             .as_str()
@@ -1094,6 +1099,13 @@ impl Git {
                     self.keep_message();
                 }
                 self.receive(Incoming::Done { result, reload: Reload::Changes });
+            }
+            // (Another branch or commit checked out, here or elsewhere: a plugin's Create Branch, a terminal)
+            Incoming::HeadChanged(repo) => {
+                if self.repo.as_ref() == Some(&repo) {
+                    self.load_changes(self.excluded());
+                    self.load_branches();
+                }
             }
             Incoming::Jobs(jobs) => self.set_jobs(jobs),
             Incoming::Image { path, result } => {
@@ -1898,6 +1910,10 @@ impl Git {
                     let url = remote["remoteUrl"].as_str().unwrap_or_default();
                     crate::widgets::term(ui, "Remote URL:", &if url.is_empty() { String::from("No origin defined") } else { shown_url(url) });
                     ui.add_space(TERM_GAP);
+                    if let Some(branch) = remote["branch"].as_str().filter(|b| !b.is_empty()) {
+                        crate::widgets::term(ui, "Branch:", branch);
+                        ui.add_space(TERM_GAP);
+                    }
                     let branch = remote["upstreamName"].as_str().filter(|b| !b.is_empty()).unwrap_or("None");
                     crate::widgets::term(ui, "Tracking Branch:", branch);
                     ui.add_space(TERM_GAP);
@@ -4268,6 +4284,28 @@ mod tests {
         assert!(version.min.y < choice.max.y && version.max.y > choice.min.y, "Version beside the choice: {version:?} {choice:?}");
         let first = harness.get(Role::CheckBox, "SkipTests").rect;
         assert!(first.min.y < version.max.y && first.max.y > version.min.y, "Version and the switches on one row: {version:?} {first:?}");
+    }
+
+    /// A branch made elsewhere, as by the Jira plugin's Create Branch, shows without Refresh, by its name though it
+    /// tracks none yet, and a file left out of the commit stays out (2026-12-28: the branch before it went on showing).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_made_elsewhere_shows_by_itself() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        loaded(&git, &mut harness).await;
+        until(&git, &mut harness, |g| g.tabs.branches.is_some()).await;
+        let repo = git.borrow().repo.clone().unwrap();
+        git.borrow_mut().changes.iter_mut().find(|c| c.path == "new.txt").unwrap().include = Inclusion::Exclude;
+        let args = Args::new(json!({ "repo": repo, "branch": "P-1-fix", "baseBranch": "" })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "git_create_branch", args).await.unwrap();
+        taskproxy::shell_view::testing::send_event(&app, "git-head-changed", json!({ "repo": "another" }));
+        harness.steps(2);
+        assert_ne!(git.borrow().remote.as_ref().unwrap().as_ref().unwrap()["branch"], "P-1-fix", "another repo's isn't this one's");
+        taskproxy::shell_view::testing::send_event(&app, "git-head-changed", json!({ "repo": repo }));
+        until(&git, &mut harness, |g| matches!(&g.remote, Some(Ok(remote)) if remote["branch"] == "P-1-fix")).await;
+        harness.steps(2);
+        assert!(harness.tree().dump().contains("P-1-fix"), "{}", harness.tree().dump());
+        assert!(git.borrow().excluded().contains("new.txt"));
     }
 
     /// New Branch at the right of the Branches title asks for a name in a dialog, Create pressable only once it has one.

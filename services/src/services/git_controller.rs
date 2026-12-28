@@ -819,6 +819,8 @@ pub(crate) struct GitBranchInfo {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitRemoteStatus {
+    /// The branch checked out, or the commit when none is.
+    pub branch: String,
     pub has_upstream: bool,
     pub upstream_name: String,
     pub ahead: u32,
@@ -1812,6 +1814,14 @@ pub(crate) async fn get_git_remote_status(
 }
 
 fn remote_status(repository: &Repository) -> Result<GitRemoteStatus, String> {
+    // The branch checked out, one with no commit yet too, or the commit when it's none
+    let branch = match repository.find_reference("HEAD") {
+        Ok(head) => match head.symbolic_target() {
+            Ok(Some(name)) => name.strip_prefix("refs/heads/").unwrap_or(name).to_string(),
+            _ => head.target().map(|commit| format!("None (at {})", &commit.to_string()[..8])).unwrap_or_default(),
+        },
+        Err(_) => String::new(),
+    };
     let mut upstream_name = String::new();
     let mut has_upstream = false;
     let mut ahead = 0;
@@ -1847,6 +1857,7 @@ fn remote_status(repository: &Repository) -> Result<GitRemoteStatus, String> {
         }
     }
     Ok(GitRemoteStatus {
+        branch,
         has_upstream,
         upstream_name,
         ahead,

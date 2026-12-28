@@ -846,7 +846,7 @@ impl ChatsPanel {
             self.call("ai_chat_approve", json!({ "chat": id, "approved": approved, "waiting": waiting }), move |r| Incoming::Done(then, r));
         }
         let top = ui.cursor().y;
-        self.input_ui(ui, index, running.is_some(), &models);
+        self.input_ui(ui, index, running.is_some(), &models, whole.height());
         let used = ui.cursor().y - top;
         if let Some(chat) = self.open.get_mut(index)
             && (chat.input_height - used).abs() > 0.5
@@ -856,8 +856,9 @@ impl ChatsPanel {
         }
     }
 
-    /// The message being written, what's given with it, the model, and Send (Stop while it answers).
-    fn input_ui(&mut self, ui: &mut Ui, index: usize, answering: bool, models: &[AiModel]) {
+    /// The message being written, what's given with it, the model, and Send (Stop while it answers), in a chat drawn
+    /// `room` tall: the message's box never takes over half of it, so Send stays in view.
+    fn input_ui(&mut self, ui: &mut Ui, index: usize, answering: bool, models: &[AiModel], room: f32) {
         let (app, wake) = (self.app.clone(), self.wake.clone());
         let chat = &mut self.open[index];
         let found = chat.chat.clone().unwrap_or_default();
@@ -881,7 +882,8 @@ impl ChatsPanel {
             chat.attached.extend(picker.dialog(ui, "Add Files", &chosen).into_iter().map(|p| Attached::Project(p.path)));
         }
         // (Enter adds a line, as Shift+Enter does: only Send sends)
-        let field = ui.push_id(("ai-chat-field", chat.id.as_str()), |ui| crate::widgets::message_field(ui, &mut chat.message, None, MESSAGE_HINT, 3, ""));
+        let options = fabric_ui::widgets::TextBoxOptions { rows: 3, most: room * 0.5, ..Default::default() };
+        let field = ui.push_id(("ai-chat-field", chat.id.as_str()), |ui| crate::widgets::message_box(ui, &mut chat.message, None, MESSAGE_HINT, options, ""));
         ui.access(&field, Role::MultilineTextInput, MESSAGE_HINT);
         let model_now = (found["chat"]["model"]["provider"].as_str().unwrap_or_default().to_string(), found["chat"]["model"]["model"].as_str().unwrap_or_default().to_string());
         let mut model_at = models.iter().position(|m| m.provider == model_now.0 && m.model == model_now.1).unwrap_or(usize::MAX);
@@ -1250,6 +1252,27 @@ mod tests {
         crate::ui::settle(&mut h);
         let send = h.get(Role::Button, "Send").rect;
         assert!(send.min.y >= 0.0 && send.max.y <= 260.5, "{send:?}");
+    }
+
+    /// A long message in a box as tall as its text stops at half the chat, scrolling there, with Send still in view.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_message_in_a_fitted_box_leaves_send_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = played(dir.path(), &dir.path().join("shop"), |_| 0).await;
+        let (panel, mut h) = panel_harness(&app);
+        h.set_size(vec2(900.0, 640.0)).steps(2);
+        h.click(Role::Button, NEW_CHAT).step();
+        until(&mut h, "the dialog", &|h| h.query(Role::Dialog, NEW_CHAT).is_some());
+        h.click(Role::Button, "Start Chat").step();
+        until(&mut h, "the chat", &|h| h.query(Role::MultilineTextInput, MESSAGE_HINT).is_some());
+        let before = h.get(Role::MultilineTextInput, MESSAGE_HINT).rect.height();
+        panel.borrow_mut().open[0].message = vec!["line"; 200].join("\n");
+        h.click(Role::Button, "Fit height to text").steps(3);
+        crate::ui::settle(&mut h);
+        let field = h.get(Role::MultilineTextInput, MESSAGE_HINT).rect;
+        assert!(field.height() > before * 2.0 && field.height() <= 320.0, "{field:?} from {before}");
+        let send = h.get(Role::Button, "Send").rect;
+        assert!(field.min.y >= 0.0 && send.max.y <= 640.5, "{field:?}, {send:?}");
     }
 
     /// A message that couldn't be sent comes back to the field, before anything typed since, whatever else of the chat

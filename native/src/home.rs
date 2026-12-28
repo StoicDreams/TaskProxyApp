@@ -657,11 +657,12 @@ impl Home {
         let card_w = (width - QUICK_GAP * (columns - 1) as f32) / columns as f32;
         let mut heights = vec![0.0_f32; columns];
         type Body = fn(&mut Home, &mut Ui);
-        let cards: [(&str, &str, Body); 8] = [
+        let cards: [(&str, &str, Body); 9] = [
             ("Application Updates", "download|fill", |home, ui| home.settings.updates_ui(ui)),
             ("Title Bar", "window-maximize|fill", |home, ui| home.settings.title_bar_ui(ui)),
             ("Plugins", "puzzle-piece|fill", |home, ui| home.plugins_ui(ui)),
             ("Websites in Pages", "globe|fill", |home, ui| home.settings.websites_ui(ui)),
+            ("Text Boxes", "align-left", |home, ui| home.settings.text_boxes_ui(ui)),
             ("Performance", "gauge|fill", |home, ui| home.settings.performance_ui(ui)),
             ("Graphics", "microchip|fill", |home, ui| home.settings.graphics_ui(ui)),
             ("Tray Icon", "inbox|fill", |home, ui| home.settings.tray_ui(ui)),

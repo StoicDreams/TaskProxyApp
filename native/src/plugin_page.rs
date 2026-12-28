@@ -290,6 +290,8 @@ fn plain(node: &Value) -> String {
 
 /// Web UI's spacing between the parts of a stack, a row, or a form (`var(--padding)`).
 const GAP: f32 = crate::widgets::PADDING;
+/// The most rows a field's raw markdown starts with: it scrolls past them, until its box is made taller.
+const RAW_ROWS: usize = 12;
 
 /// How wide a node is drawn on one line, for sizing a table's columns as the web table's are (as wide as their
 /// values): its text, and what a pill, badge, button, or a row of them adds round it. Rounded up, with a point to
@@ -1821,16 +1823,24 @@ impl PluginPage {
                 }
             }
             if raw {
-                let bg = ui.theme().code_bg;
-                ui.frame(bg, 6.0, |ui| ui.wrapped_label(&text));
-                return;
+                let rows = text.lines().count().clamp(3, RAW_ROWS);
+                ui.push_id(("raw", path), |ui| ui.text_view_multiline(&text, "Markdown", rows));
+            } else {
+                // (Its text selected apart from what's round it, so Ctrl+A takes the field's text alone)
+                ui.text_region(("markdown", path), |ui| self.markdown_body_ui(ui, node, &text, path));
             }
+            return;
         }
+        self.markdown_body_ui(ui, node, &text, path);
+    }
+
+    /// A markdown node's text rendered, with its images.
+    fn markdown_body_ui(&mut self, ui: &mut Ui, node: &Value, text: &str, path: &str) {
         // Images come only from the node's own data URIs, each drawn where its line is
         // (Borrowed: copied, every frame copied each picture's data)
         let empty = Map::new();
         let images = node["images"].as_object().unwrap_or(&empty);
-        for piece in image_pieces(&text) {
+        for piece in image_pieces(text) {
             match piece {
                 Piece::Text(chunk) => self.follow_links(ui, &chunk, path),
                 Piece::Image(alt, key) => {
@@ -2474,6 +2484,32 @@ fn image_note(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ctrl+A in a field's markdown, raw or rendered, selects its text and nothing round it (2026-12-28: it did nothing
+    /// in a Jira description).
+    #[test]
+    fn ctrl_a_selects_a_markdown_fields_text() {
+        use fabric_ui::{Key, Modifiers, Role};
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let node = json!({ "type": "stack", "children": [{ "type": "text", "text": "Before it" }, { "type": "markdown", "toggle": true, "text": "First words\n\nLast words" }, { "type": "text", "text": "After it" }] });
+        let mut page = PluginPage::card(app, Arc::new(|| {}), "jira", node);
+        let mut h = fabric_ui::Harness::new(move |ui| {
+            page.card_ui(ui);
+        });
+        h.set_size(vec2(600.0, 400.0)).steps(2);
+        let click = |h: &mut fabric_ui::Harness<'_>, label: &str| {
+            let node = h.tree().nodes().iter().find(|n| n.label == label).unwrap_or_else(|| panic!("no {label:?}: {}", h.tree().dump())).rect;
+            h.click_at(vec2(node.min.x + 3.0, node.min.y + 5.0));
+            h.shortcut(Modifiers::COMMAND, Key::A).shortcut(Modifiers::COMMAND, Key::C);
+            h.take_copied()
+        };
+        assert_eq!(click(&mut h, "First words").as_deref(), Some("First words\nLast words"));
+        // Raw, it's a box that's only read
+        h.click(Role::Link, "Show raw").steps(2);
+        assert!(h.get(Role::MultilineTextInput, "Markdown").read_only);
+        assert_eq!(click(&mut h, "Markdown").as_deref(), Some("First words\n\nLast words"));
+    }
 
     /// A page's images stayed loaded after the plugin drew the page without them, each new one adding a texture
     /// that was never freed.

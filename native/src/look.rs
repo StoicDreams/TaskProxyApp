@@ -30,6 +30,10 @@ pub fn accessibility(saved: &Value) -> Accessibility {
     }
 }
 
+/// How multi-line text boxes start, chosen in Settings: `FIT`, as tall as their text, or at a fixed height.
+pub const TEXT_BOXES: &str = "app-text-boxes";
+pub const FIT: &str = "fit";
+
 /// Where the colours adjusted in each theme are kept (`webui-theme-selector`'s): by the theme's saved name, each
 /// colour as `--color-{name}` (and its `-offset`).
 const COLORS_KEY: &str = "session-theme-colors";
@@ -243,8 +247,9 @@ pub fn theme(app: &AppCtx) -> Theme {
     let name = name.as_str().unwrap_or_default().to_string();
     let colors = current(app, COLORS_KEY)[&name].clone();
     let saved = current(app, "app-accessibility");
+    let fit_text_boxes = current(app, TEXT_BOXES) == FIT;
     // (Made again only when what it's made from changes: every area made it every frame, several times a frame)
-    let from = (name, colors, saved, theme_packages::changes());
+    let from = (name, colors, saved, fit_text_boxes, theme_packages::changes());
     BUILT.with(|built| {
         let mut built = built.borrow_mut();
         if let Some((made_from, theme)) = built.as_ref()
@@ -252,15 +257,17 @@ pub fn theme(app: &AppCtx) -> Theme {
         {
             return theme.clone();
         }
-        let theme = theme_of(&from.0, &from.1).with_accessibility(&accessibility(&from.2));
+        let mut theme = theme_of(&from.0, &from.1).with_accessibility(&accessibility(&from.2));
+        theme.fit_text_boxes = fit_text_boxes;
         *built = Some((from, theme.clone()));
         theme
     })
 }
 
-/// What a theme is made from: its name, its adjusted colours, the accessibility settings, and which installed theme
+/// What a theme is made from: its name, its adjusted colours, the accessibility settings, whether text boxes start as
+/// tall as their text, and which installed theme
 /// packages (`theme_packages::changes`).
-type MadeFrom = (String, Value, Value, u64);
+type MadeFrom = (String, Value, Value, bool, u64);
 
 thread_local! {
     /// The theme last made on this thread, with the theme's name, its adjusted colours and the accessibility settings

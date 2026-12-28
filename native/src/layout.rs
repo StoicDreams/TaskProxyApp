@@ -598,6 +598,9 @@ pub struct Dropped {
 static DROPS: std::sync::LazyLock<Mutex<std::collections::HashMap<fabric_ui::Id, Vec<Dropped>>>> = std::sync::LazyLock::new(Mutex::default);
 
 thread_local! {
+    /// How tall each markdown editor's box was last drawn, by the screen it's on and its id, for those that aren't as
+    /// tall as their rows.
+    static FIELD_HEIGHTS: RefCell<std::collections::HashMap<(usize, fabric_ui::Id), f32>> = RefCell::default();
     /// What each markdown editor last said of files dropped into it (success or warning), by its id, until closed.
     static DROP_NOTES: RefCell<std::collections::HashMap<fabric_ui::Id, (String, &'static str)>> = RefCell::default();
 }
@@ -688,7 +691,10 @@ pub fn markdown_editor_with(ui: &mut Ui, app: &AppCtx, id: impl std::hash::Hash,
         view_failed_ui(ui, app);
         let t = ui.theme().clone();
         let line = ui.ctx().fonts.line_height(fabric_ui::FontId::DEFAULT, t.text_size);
-        let height = (line * options.rows.max(1) as f32 + t.button_padding.y * 2.0).ceil();
+        // (As tall as the markdown's box was last drawn, which is dragged or fits its text)
+        let least = (line * options.rows.max(1) as f32 + t.button_padding.x.min(6.0) * 2.0).ceil();
+        let field_key = (std::ptr::from_mut(ui.ctx()) as usize, ui.make_id("field"));
+        let height = FIELD_HEIGHTS.with(|h| h.borrow().get(&field_key).copied()).unwrap_or(least);
         let single = view != MarkdownView::Both;
         match view {
             MarkdownView::Markdown => ui.show_split_pane("split", SplitPane::First),
@@ -721,6 +727,12 @@ pub fn markdown_editor_with(ui: &mut Ui, app: &AppCtx, id: impl std::hash::Hash,
                 });
             },
         );
+        if let Some(f) = r.first.as_ref()
+            && (f.rect.height().ceil() - height).abs() > 0.5
+        {
+            FIELD_HEIGHTS.with(|h| h.borrow_mut().insert(field_key, f.rect.height().ceil()));
+            ui.request_repaint();
+        }
         // A strip switching what shows alone keeps it
         if single && r.changed {
             let next = match r.alone {
@@ -1112,6 +1124,28 @@ mod tests {
             h.click(Role::CheckBox, "Two").steps(2);
             assert_eq!(h.state(), &(TEXT.replace("[x]", "[ ]"), 1), "with files: {files}");
         }
+    }
+
+    /// A markdown editor is as tall as its box, fitted to its text or not, and what's under it moves with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_markdown_editor_is_as_tall_as_its_box() {
+        let (app, _dir) = app();
+        forget_markdown_view();
+        let mut text = vec!["A line."; 30].join("\n");
+        let mut h = Harness::new(move |ui| {
+            markdown_editor(ui, &app, "tall", &mut text, MarkdownEditor::new("Notes", 4));
+            ui.button("Under");
+        });
+        h.set_size(vec2(1000.0, 2000.0)).steps(3);
+        let places = |h: &Harness<'_>| (h.get(Role::MultilineTextInput, "Notes").rect, h.get(Role::Button, "Under").rect.min.y);
+        let (fixed, under) = places(&h);
+        let gap = under - fixed.max.y;
+        h.click(Role::Button, "Fit height to text").steps(4);
+        let (fitted, under) = places(&h);
+        assert!(fitted.height() > fixed.height() * 3.0, "{fitted:?} from {fixed:?}");
+        assert!((under - fitted.max.y - gap).abs() <= 1.0, "right under it: {under} after {fitted:?}, {gap} before");
+        h.click(Role::Button, "Fit height to text").steps(4);
+        assert_eq!(places(&h).0, fixed);
     }
 
     /// Narrower than both need, the markdown shows first, its strip showing the preview.

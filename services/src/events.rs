@@ -24,6 +24,8 @@ pub(crate) const BROWSER_EVENTS: &[&str] = &[
     crate::services::project_watch::CHANGED,
     // (Paths in the project, which View can list)
     crate::services::project_watch::OPEN_CHANGED,
+    // (The repo's path in the project)
+    crate::services::project_watch::HEAD_CHANGED,
     // (Which items changed, by id: no text)
     crate::services::tasks::CHANGED,
     // (The project and what ran, or why it couldn't: no values)
