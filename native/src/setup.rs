@@ -601,12 +601,18 @@ impl SetupPage {
                             crate::widgets::badge(ui, said, variant);
                         });
                         ui.weak(&format!("Needs {}; found {}.", r["needs"].as_str().unwrap_or_default(), r["found"].as_str().unwrap_or_default()));
-                        // The script that installs it, to read before it runs
+                        let run_tip = if needs_trust(r) { "Run the script in Terminals, once you trust the project it comes from" } else { "Run the script in Terminals" };
+                        // The script that installs it, to read before it runs, with Run on its bar
                         if let Some(shown) = r["shown"].as_str() {
                             if r["admin"] == true {
                                 ui.small("Needs administrator rights: the system asks for your password in Terminals.");
                             }
-                            crate::webui_md::code_ui(ui, r["language"].as_str().unwrap_or("pwsh"), &format!("{name}'s install script"), shown);
+                            let run = format!("Run {name}'s install script");
+                            if crate::webui_md::script_ui(ui, r["language"].as_str().unwrap_or("pwsh"), &format!("{name}'s install script"), shown, Some((&run, run_tip)))
+                                && let Some(command) = r["install"].as_str()
+                            {
+                                install = Some((name.clone(), command.to_string(), needs_trust(r)));
+                            }
                         }
                         // Its install page, Edit (where Delete is), then Install or Update last
                         let install_page = format!("Open {name}'s Install Page");
@@ -637,7 +643,7 @@ impl SetupPage {
                             at += 1;
                         }
                         if let Some(command) = r["install"].as_str() {
-                            ui.tooltip(&pressed[at], if needs_trust(r) { "Run the script above in Terminals, once you trust the project it comes from" } else { "Run the script above in Terminals" });
+                            ui.tooltip(&pressed[at], run_tip);
                             if pressed[at].clicked() {
                                 install = Some((name.clone(), command.to_string(), needs_trust(r)));
                             }
@@ -662,8 +668,14 @@ impl SetupPage {
                             ui.small("May need administrator rights: the system asks for your password in Terminals.");
                         }
                         let asks = needs_trust(step);
+                        let run_tip = if asks { "Run the script in Terminals, once you trust the project whose code it runs" } else { "Run the script in Terminals" };
                         if let Some(shown) = step["shown"].as_str() {
-                            crate::webui_md::code_ui(ui, step["language"].as_str().unwrap_or("pwsh"), &format!("{title}: script"), shown);
+                            let run = format!("Run script: {title}");
+                            if crate::webui_md::script_ui(ui, step["language"].as_str().unwrap_or("pwsh"), &format!("{title}: script"), shown, Some((&run, run_tip)))
+                                && let Some(script) = step["script"].as_str()
+                            {
+                                install = Some((title.clone(), script.to_string(), asks));
+                            }
                         }
                         // Variables (where its values go), then Run at the right
                         let mut actions = Vec::new();
@@ -684,7 +696,7 @@ impl SetupPage {
                         }
                         if let (Some(script), Some(run)) = (script, pressed.last()) {
                             ui.access(run, fabric_ui::Role::Button, &format!("Run {title}"));
-                            ui.tooltip(run, if asks { "Run the script above in Terminals, once you trust the project whose code it runs" } else { "Run the script above in Terminals" });
+                            ui.tooltip(run, run_tip);
                             if run.clicked() {
                                 install = Some((title.clone(), script.to_string(), asks));
                             }
@@ -1167,6 +1179,42 @@ mod tests {
         h.click(Role::Button, "Open Variables for Set API_TOKEN in Variables");
         crate::ui::settle(&mut h);
         assert!(page.borrow().open_variables);
+    }
+
+    /// Each script shown has a play button on its bar, as a page's has, that runs it as the button below does, asking
+    /// to trust the project first where that does; without PowerShell too, where they're `proxsh` blocks (2026-12-27:
+    /// they had only Copy).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shown_script_runs_from_its_play_button() {
+        for own in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("repo");
+            std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+            std::fs::write(root.join(".env.example"), "A=\n").unwrap();
+            let step = "echo own";
+            let git = if own { json!({ "tool": "git", "install": { "linux-apt": step, "linux": step, "windows": step, "macos": step } }) } else { json!({ "tool": "git" }) };
+            std::fs::write(root.join(SETUP_FILE), json!({ "requirements": [git, { "file": ".env" }] }).to_string()).unwrap();
+            let app = opened(&root, &dir.path().join("data"), !own).await;
+            let played = taskproxy::os::play(&app);
+            played.set_os_release("ID=ubuntu\nID_LIKE=debian\n");
+            let page = std::rc::Rc::new(std::cell::RefCell::new(SetupPage::new(app.clone(), Arc::new(|| {}))));
+            let drawn = page.clone();
+            let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+            h.set_size(vec2(1100.0, 2400.0)).step();
+            until(&mut h, "checked", &|h| h.query(Role::Button, "Run Git's install script").is_some() && h.query(Role::Button, "Run script: Create .env from .env.example").is_some());
+            assert!(page.borrow().checked.as_ref().unwrap().as_ref().unwrap()["requirements"][0]["language"] == "proxsh");
+            h.click(Role::Button, "Run Git's install script");
+            crate::ui::settle(&mut h);
+            if own {
+                until(&mut h, "asked", &|h| h.query(Role::Button, "Trust Project").is_some());
+                assert!(page.borrow().started.is_none(), "nothing runs until it's trusted");
+                continue;
+            }
+            assert_eq!(page.borrow().started.as_deref(), Some("Setup: Git"));
+            h.click(Role::Button, "Run script: Create .env from .env.example");
+            crate::ui::settle(&mut h);
+            assert_eq!(page.borrow().started.as_deref(), Some("Setup: Create .env from .env.example"));
+        }
     }
 
     /// A step from the project's own files, in a project not trusted yet, asks to trust it before it runs: Cancel runs

@@ -483,8 +483,20 @@ impl fabric_ui::widgets::MarkdownHooks for CodeBlocks {
 /// UI's ```` ```pwsh:Title ````), Copy and the language, over the code, highlighted off the window's thread (plain
 /// until it is).
 pub fn code_ui(ui: &mut Ui, language: &str, title: &str, code: &str) {
+    script_ui(ui, language, title, code, None);
+}
+
+/// `code_ui`, with a play button beside Copy when `run` gives its name and tooltip: true when it was clicked.
+pub fn script_ui(ui: &mut Ui, language: &str, title: &str, code: &str, run: Option<(&str, &str)>) -> bool {
     let language = language.to_lowercase();
-    if crate::code_block::bar(ui, title, &language, "Copy code", |_| {}) {
+    let mut ran = false;
+    let copy = crate::code_block::bar(ui, title, &language, "Copy code", |row| {
+        if let Some((name, tip)) = run {
+            let size = row.theme().row_height;
+            ran = crate::icons::button_tip(row, "play", size, name, tip).clicked();
+        }
+    });
+    if copy {
         ui.copy_text(code);
     }
     let path = crate::code_block::block_path(&language);
@@ -493,6 +505,7 @@ pub fn code_ui(ui: &mut Ui, language: &str, title: &str, code: &str) {
         let h = h.get_or_insert_with(|| crate::code_block::Highlights::new(Arc::new(wake_all)));
         crate::code_block::lines(ui, code, h.tokens(&path, code));
     });
+    ran
 }
 
 thread_local! {
