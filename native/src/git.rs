@@ -539,6 +539,18 @@ pub fn set_project_value(map: &mut Value, path: String, value: Value) {
     }
 }
 
+/// Every project's status read for a screen, kept for the projects it has none for yet: each was also sent as it was
+/// read, and one sent since is newer than this answer.
+pub fn fill_project_values(map: &mut Value, all: Value) {
+    if let Value::Object(all) = all {
+        for (path, value) in all {
+            if map.get(&path).is_none() {
+                set_project_value(map, path, value);
+            }
+        }
+    }
+}
+
 /// A repo's markers in the picker, as the web one's badges say them: CI, changes, behind, ahead.
 pub fn repo_markers(status: &Value, ci: &Value) -> String {
     let mut marks = Vec::new();

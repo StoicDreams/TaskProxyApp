@@ -295,6 +295,7 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(crate::services::tasks::TasksState::default())
         .manage(crate::services::project_watch::OpenFiles::default())
         .manage(crate::services::project_watch::ShownRepos::default())
+        .manage(crate::services::git_watch::SentStatuses::default())
         .manage(crate::services::ci_status::CiShown::default())
         .manage(crate::services::ai::ModelsShown::default())
         .manage(crate::services::ollama::OllamaState::default())

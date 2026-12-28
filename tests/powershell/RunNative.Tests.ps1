@@ -4,7 +4,7 @@ BeforeAll {
     . (Join-Path $PSScriptRoot 'Support.ps1')
     # Its functions tested here, defined here from the script's text
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Scripts 'RunNative.ps1'), [ref]$null, [ref]$null)
-    foreach ($name in 'Write-Step', 'Invoke-Program', 'Get-Latest', 'Build-Latest') {
+    foreach ($name in 'Write-Step', 'Invoke-Program', 'Get-Latest', 'Build-Latest', 'Get-Runnable', 'Start-App') {
         $function = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
         . ([scriptblock]::Create($function.Extent.Text))
     }
@@ -55,6 +55,36 @@ Describe 'RunNative.ps1' {
         function Build-Native { $script:built += 'failed'; $false }
         Build-Latest | Should -BeFalse
         $script:built[-2..-1] | Should -Be @('whole', 'failed')
+    }
+
+    # (2026-12-28: the app running had to be closed by hand first, or the new one only showed its window)
+    It 'opens the app built in place of the one running' {
+        $dir = New-TempFolder 'run-native-'
+        $script:root = $dir
+        $script:native = $dir
+        $script:Backend = 'winit'
+        Mock Get-Runnable { $binary }
+        Mock Start-Process {
+            $script:asked = $ArgumentList
+            $done = [pscustomobject]@{ Handle = 0; ExitCode = 0 }
+            $done | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($wait) $true } -PassThru
+        }
+        Start-App
+        $script:asked | Should -Be @('--replace', '--backend', 'winit')
+    }
+
+    It 'runs a copy where a running program cannot be written over, another when that one is running' {
+        $dir = New-TempFolder 'run-native-'
+        $binary = Join-Path $dir 'app.exe'
+        Set-Content -LiteralPath $binary -Value 'new' -NoNewline
+        Get-Runnable $binary $false | Should -BeExactly $binary
+        $first = Get-Runnable $binary $true
+        $first | Should -BeExactly (Join-Path $dir 'app-run1.exe')
+        # (Held open, as a running program's file is)
+        $held = [System.IO.File]::Open($first, 'Open', 'ReadWrite', 'None')
+        try { $second = Get-Runnable $binary $true } finally { $held.Dispose() }
+        $second | Should -BeExactly (Join-Path $dir 'app-run2.exe')
+        [System.IO.File]::ReadAllText($second) | Should -BeExactly 'new'
     }
 
     # (2026-12-09: a stuck build stopped every rust-lld and ld.lld on the computer, other projects' builds included)

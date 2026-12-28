@@ -189,6 +189,21 @@ fn main() {
         // SAFETY: the process's one thread so far; nothing else reads the environment yet
         unsafe { std::env::remove_var(single::REPLACES) };
     }
+    // (Started by RunNative.ps1 with a new build: the copy running closes and opens it. Never by the copy it opens)
+    let mut replacing = replacing;
+    if !replacing
+        && std::env::args().any(|arg| arg == single::REPLACE)
+        && let Ok(dir) = &dir
+    {
+        match single::started_to_replace(dir) {
+            Ok(Some(wait)) => replacing = wait,
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
     let claim = |dir: &std::path::Path| if replacing { single::claim_replacing(dir, std::time::Duration::from_secs(60)) } else { single::claim(dir) };
     // (The lock is held until the process ends)
     let (listener, _instance_lock) = match dir.as_deref().map(claim) {
@@ -226,6 +241,7 @@ fn main() {
         winit_window::run(app, host, listener)
     };
     end_runtime(runtime);
+    single::open_next();
     taskproxy::lifecycle::end_process(code);
 }
 

@@ -20,7 +20,7 @@ pub enum UiMessage {
 }
 
 /// Asks the window to close, saving first, when the app is asked to end: Ctrl+C, or SIGTERM where there is one
-/// (as `RunNative.ps1` ends the app before starting it again). Without this, the app would end unsaved.
+/// (as a session ending does). Without this, the app would end unsaved.
 pub fn close_on_signals(ui: std::sync::Arc<dyn UiSender>) {
     taskproxy::app::spawn(async move {
         #[cfg(unix)]

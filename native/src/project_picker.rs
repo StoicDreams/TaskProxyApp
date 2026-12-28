@@ -1,7 +1,7 @@
 //! The nav's project picker, as the web one (`app-project-dropdown`, a `webui-select`): each saved project with its
 //! icon (or a tile of its initials) and its git status (CI, changed files, commits behind and ahead) as badges. The
-//! status is read every 30 seconds, and the remotes fetched every five minutes, as the web one does; icons are read
-//! when the projects change.
+//! status is read as the projects change, then sent by the services as each repo changes (`git_watch`); CI results are
+//! read every 30 seconds, and the remotes fetched every five minutes; icons are read when the projects change.
 
 use fabric_ui::{Rect, Response, Role, TextureId, Ui};
 use serde_json::{Value, json};
@@ -12,13 +12,9 @@ use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 use taskproxy::shell_view::ProjectEntry;
 
-const STATUS_EVERY: Duration = Duration::from_secs(30);
+/// How often CI results are read.
+const CI_EVERY: Duration = Duration::from_secs(30);
 
-/// How long after asking it's asked again, when the answer took `took`: longer when many or large projects take long
-/// to look at, so that takes a small part of the time.
-fn again_after(took: Duration) -> Duration {
-    (took * 20).clamp(STATUS_EVERY, STATUS_EVERY * 10)
-}
 const FETCH_EVERY: Duration = Duration::from_secs(300);
 
 enum Incoming {
@@ -51,8 +47,8 @@ pub struct ProjectPicker {
     /// The projects the icons were read for.
     icons_for: Vec<String>,
     asked: Option<Instant>,
-    /// How long after that it's asked again (`again_after`).
-    again: Duration,
+    /// Whether every project's git status was asked for since the projects changed.
+    status_read: bool,
     fetched: Option<Instant>,
     /// The number of the last status ask and icon read: an answer to an older one, landing after it, is let go.
     status_asked: u64,
@@ -112,7 +108,7 @@ impl ProjectPicker {
             stale: Vec::new(),
             icons_for: Vec::new(),
             asked: None,
-            again: STATUS_EVERY,
+            status_read: false,
             fetched: None,
             status_asked: 0,
             icons_asked: 0,
@@ -150,12 +146,7 @@ impl ProjectPicker {
         let items: Vec<Incoming> = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         for item in items {
             match item {
-                Incoming::Status(n, v) if n == self.status_asked => {
-                    self.status = v;
-                    let took = self.asked.map(|at| at.elapsed()).unwrap_or_default();
-                    self.again = again_after(took);
-                    self.wake_after(self.again.saturating_sub(took));
-                }
+                Incoming::Status(n, v) if n == self.status_asked => crate::git::fill_project_values(&mut self.status, v),
                 Incoming::Ci(n, v) if n == self.status_asked => self.ci = v,
                 Incoming::Status(..) | Incoming::Ci(..) => {}
                 Incoming::One(ci, path, value) => crate::git::set_project_value(if ci { &mut self.ci } else { &mut self.status }, path, value),
@@ -164,7 +155,7 @@ impl ProjectPicker {
                     self.icon_images = list.into_iter().collect();
                 }
                 Incoming::Icons(..) => {}
-                // (New ahead and behind counts once the remotes are fetched)
+                // (CI results of what was fetched; the services send the new ahead and behind counts)
                 Incoming::Fetched => self.asked = None,
             }
         }
@@ -175,22 +166,22 @@ impl ProjectPicker {
         if paths != self.icons_for {
             self.icons_for = paths;
             self.read_icons();
-            self.asked = None;
+            (self.asked, self.status_read) = (None, false);
         }
         if self.fetched.is_none_or(|at| at.elapsed() >= FETCH_EVERY) {
             self.fetched = Some(Instant::now());
             self.call("fetch_project_remotes", json!({}), |_| Some(Incoming::Fetched));
         }
-        if self.asked.is_none_or(|at| at.elapsed() >= self.again) {
+        if self.asked.is_none_or(|at| at.elapsed() >= CI_EVERY) {
             self.asked = Some(Instant::now());
             let repo = self.current_repo();
             self.status_asked += 1;
             let n = self.status_asked;
-            self.call("get_project_git_status", json!({ "currentRepo": repo }), move |r| r.ok().map(|v| Incoming::Status(n, v)));
+            if !std::mem::replace(&mut self.status_read, true) {
+                self.call("get_project_git_status", json!({ "currentRepo": repo }), move |r| r.ok().map(|v| Incoming::Status(n, v)));
+            }
             self.call("get_project_ci_status", json!({ "currentRepo": repo }), move |r| r.ok().map(|v| Incoming::Ci(n, v)));
-            // (Unanswered, it's asked again then)
-            self.again = STATUS_EVERY;
-            self.wake_after(STATUS_EVERY);
+            self.wake_after(CI_EVERY);
         }
     }
 
@@ -280,14 +271,6 @@ mod tests {
     use fabric_ui::Harness;
     use std::cell::RefCell;
     use std::rc::Rc;
-
-    /// Projects that take long to look at are looked at less often, never less than every five minutes.
-    #[test]
-    fn projects_slow_to_look_at_are_looked_at_less_often() {
-        assert_eq!(again_after(Duration::from_millis(200)), STATUS_EVERY);
-        assert_eq!(again_after(Duration::from_secs(4)), Duration::from_secs(80));
-        assert_eq!(again_after(Duration::from_secs(600)), Duration::from_secs(300));
-    }
 
     #[test]
     fn the_picker_lists_the_projects_and_says_which_was_picked() {
@@ -411,6 +394,19 @@ mod tests {
         picker.tick(&[]);
         assert!(picker.icon_images.contains_key("/new") && !picker.icon_images.contains_key("/old"), "the newest read's icons");
         assert_eq!(picker.status, json!({ "/new": { "changes": 1 } }), "the newest ask's status");
+    }
+
+    /// A status the services sent since every project's was asked for stays when that answer lands after it: a commit
+    /// made meanwhile was shown, then its files counted again.
+    #[test]
+    fn a_status_sent_since_is_kept_over_an_older_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut picker = ProjectPicker::new(app.clone(), Arc::new(|| {}));
+        taskproxy::shell_view::testing::send_event(&app, "project-git-status", json!({ "path": "/a", "status": { "changes": 0 } }));
+        picker.inbox.lock().unwrap().push(Incoming::Status(0, json!({ "/a": { "changes": 6 }, "/b": { "changes": 2 } })));
+        picker.tick(&[]);
+        assert_eq!(picker.status, json!({ "/a": { "changes": 0 }, "/b": { "changes": 2 } }));
     }
 
     #[test]

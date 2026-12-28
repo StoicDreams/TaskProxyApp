@@ -371,7 +371,7 @@ impl Home {
 
     fn receive(&mut self, item: Incoming) {
         match item {
-            Incoming::Status(v) => self.status = v,
+            Incoming::Status(v) => crate::git::fill_project_values(&mut self.status, v),
             Incoming::ImportModels(models) => self.import_ai.models = Some(models),
             // Only the latest choice's save lets the tab kept show. One that failed keeps the choice shown here and
             // says why it wasn't kept.

@@ -37,6 +37,8 @@ pub fn start(app: &AppCtx) {
     crate::app::spawn(crate::background::background_tasks(app.clone()));
     // Changes made to the open project's pages and settings outside Task Proxy, as through git.
     crate::app::spawn(crate::services::project_watch::watch(app.clone()));
+    // Every project's git status, as its repo changes.
+    crate::app::spawn(crate::services::git_watch::watch(app.clone()));
     // The Tasks page's items changed on disk, read again.
     crate::services::tasks::watch(app);
     // The open project's triggers turned on here, run when their moment comes.

@@ -1,16 +1,27 @@
 //! One copy of the native app at a time: two would save over each other's data. The first copy holds a lock on
 //! `native-instance.lock` in the app's data folder for as long as it runs, and listens on a local port it writes to
-//! `native-instance`; a copy started after it asks it to show its window, and ends.
+//! `native-instance`; a copy started after it asks it to show its window, and ends. One started with `--replace` (a new
+//! build, by `RunNative.ps1`) asks it to close and open that build instead: the copy running does it itself, once it
+//! has saved, so a script in its own Terminals can start a new build though the script ends with it.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const FILE: &str = "native-instance";
 /// Locked by the copy running, until it ends (the system lets go of it then, however it ended).
 const LOCK: &str = "native-instance.lock";
 const SHOW: &str = "show";
+const RESTART: &str = "restart";
+/// What to open next, for the copy running to read when it's asked to restart: kept in the data folder, which only
+/// this user can write, as anything on the computer can reach the port.
+const NEXT_FILE: &str = "native-next";
+/// Asks the copy running, if any, to close and open this build.
+pub const REPLACE: &str = "--replace";
+/// How long the copy running may take to save and close when it's replaced.
+const CLOSE_WAIT: Duration = Duration::from_secs(60);
 /// The most read of a line on the port: `show` and its line end fit many times over, and whatever else connects can't
 /// make this copy keep more.
 const MOST_LINE: u64 = 64;
@@ -31,14 +42,23 @@ pub enum Claim {
     Other,
 }
 
+/// The port the copy running wrote in `dir`, if one ever did.
+fn port_in(dir: &Path) -> Option<u16> {
+    std::fs::read_to_string(dir.join(FILE)).ok()?.trim().parse().ok()
+}
+
 /// Asks the copy listening on the port written in `dir` to show its window: whether one answered.
 fn ask_to_show(dir: &Path) -> bool {
-    let Ok(port) = std::fs::read_to_string(dir.join(FILE)) else { return false };
-    let Ok(port) = port.trim().parse::<u16>() else { return false };
+    ask(dir, SHOW)
+}
+
+/// Asks the copy listening on the port written in `dir` for `what`: whether one answered that it will.
+fn ask(dir: &Path, what: &str) -> bool {
+    let Some(port) = port_in(dir) else { return false };
     let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)) else { return false };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     // Only a copy of this app answers what it was asked; anything else on the port isn't one.
-    writeln!(stream, "{SHOW}").is_ok() && read_short_line(stream).is_ok_and(|answer| answer.trim() == SHOW)
+    writeln!(stream, "{what}").is_ok() && read_short_line(stream).is_ok_and(|answer| answer.trim() == what)
 }
 
 /// The lock file, opened (made when missing), or None when it can't be.
@@ -79,12 +99,14 @@ pub fn claim(dir: &Path) -> Claim {
     }
 }
 
+/// Whether something takes connections on `port`.
+fn answers(port: u16) -> bool {
+    TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).is_ok()
+}
+
 /// Whether a copy runs in `dir`: one answers on its port, or holds the lock.
 fn running(dir: &Path) -> bool {
-    let listening = std::fs::read_to_string(dir.join(FILE))
-        .ok()
-        .and_then(|port| port.trim().parse::<u16>().ok())
-        .is_some_and(|port| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).is_ok());
+    let listening = port_in(dir).is_some_and(answers);
     // (Let go of at once when this one gets it: the lock file's handle closes with it)
     listening || lock_file(dir).is_some_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
@@ -105,14 +127,132 @@ pub fn claim_replacing(dir: &Path, wait: Duration) -> Claim {
     claim(dir)
 }
 
-/// Calls `show` whenever a copy started later asks, on a thread of its own.
-pub fn listen(listener: TcpListener, show: impl Fn() + Send + 'static) {
+/// A program to open in this copy's place.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Next {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+/// What came of asking the copy running to give way (`replace`).
+#[derive(Debug, PartialEq)]
+pub enum Replaced {
+    /// None runs: this copy is the one to run.
+    NoneRuns,
+    /// It closed, and opens `Next` itself: this one ends.
+    Closed,
+    /// It said it would, and is still running.
+    StillRuns,
+    /// It's from before copies could be asked: this one waits for it to be closed by hand.
+    CantBeAsked,
+}
+
+/// Asks the copy running in `dir` to save, close, and open `next`, and waits up to `wait` for it to close.
+pub fn replace(dir: &Path, next: &Next, wait: Duration) -> Replaced {
+    if !running(dir) {
+        return Replaced::NoneRuns;
+    }
+    let port = port_in(dir);
+    let file = dir.join(NEXT_FILE);
+    let written = serde_json::to_vec(next).is_ok_and(|text| std::fs::write(&file, text).is_ok());
+    if !written || !ask(dir, RESTART) {
+        let _ = std::fs::remove_file(&file);
+        return Replaced::CantBeAsked;
+    }
+    // (By the port it had: the copy it opens has another)
+    let started = std::time::Instant::now();
+    while port.is_some_and(answers) {
+        if started.elapsed() >= wait {
+            return Replaced::StillRuns;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Replaced::Closed
+}
+
+/// Started with `--replace`: whether this copy goes on to run, waiting for the one running first (Some(true)) or not
+/// (Some(false)); None when it's done, as the copy running opens this build.
+pub fn started_to_replace(dir: &Path) -> Result<Option<bool>, String> {
+    let next = Next { program: std::env::current_exe().map_err(|err| err.to_string())?, args: args_without_replace(std::env::args()) };
+    match replace(dir, &next, CLOSE_WAIT) {
+        Replaced::NoneRuns => Ok(Some(false)),
+        Replaced::Closed => Ok(None),
+        Replaced::StillRuns => Err(String::from("The Task Proxy running didn't close. Close it, then run this again.")),
+        Replaced::CantBeAsked => {
+            println!("The Task Proxy running is too old to close itself: close it within a minute, and this one opens.");
+            Ok(Some(true))
+        }
+    }
+}
+
+/// The app's arguments (its own name aside) without `--replace`, which was for the copy that asked alone.
+fn args_without_replace(args: impl Iterator<Item = String>) -> Vec<String> {
+    args.skip(1).filter(|arg| arg != REPLACE).collect()
+}
+
+/// What this copy opens once it has closed.
+static NEXT: Mutex<Option<Next>> = Mutex::new(None);
+
+/// Hears from copies started later: the window is shown, or closed as its close button does, with the build asked for
+/// opened after (`open_next`).
+pub fn hear(listener: TcpListener, dir: Option<PathBuf>, ui: std::sync::Arc<dyn crate::ui::UiSender>) {
+    use crate::ui::UiMessage;
+    let shown = ui.clone();
+    listen(listener, move || shown.send(UiMessage::Show), move || {
+        let Some(next) = dir.as_deref().and_then(take_next) else { return false };
+        if let Ok(mut kept) = NEXT.lock() {
+            *kept = Some(next);
+        }
+        ui.send(UiMessage::CloseRequested);
+        true
+    });
+}
+
+/// What a copy started with `--replace` asked to be opened, taken from `dir`.
+fn take_next(dir: &Path) -> Option<Next> {
+    let file = dir.join(NEXT_FILE);
+    let next = serde_json::from_slice(&std::fs::read(&file).ok()?).ok();
+    let _ = std::fs::remove_file(&file);
+    next
+}
+
+/// Opens what `hear` was asked to, as this copy ends: the last thing it does, so nothing it ends takes it along.
+pub fn open_next() {
+    let Some(next) = NEXT.lock().ok().and_then(|mut next| next.take()) else { return };
+    if let Err(err) = command_for(&next, &taskproxy::os::process().host_env()).spawn() {
+        eprintln!("{} couldn't be opened: {err}", next.program.display());
+    }
+}
+
+/// How `next` is started: with the computer's own environment, and told it replaces this copy, so it waits for its end.
+fn command_for(next: &Next, host_env: &[(String, Option<String>)]) -> std::process::Command {
+    let mut command = std::process::Command::new(&next.program);
+    command.args(&next.args);
+    for (name, value) in host_env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    command.env(REPLACES, "1");
+    command
+}
+
+/// Calls `show` or `restart` whenever a copy started later asks, on a thread of its own. The copy is answered when
+/// it's done (`restart` says whether it will be).
+pub fn listen(listener: TcpListener, show: impl Fn() + Send + 'static, restart: impl Fn() -> bool + Send + 'static) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            if read_short_line(&stream).is_ok_and(|line| line.trim() == SHOW) {
-                let _ = writeln!(&stream, "{SHOW}");
-                show();
+            match read_short_line(&stream).unwrap_or_default().trim() {
+                SHOW => {
+                    let _ = writeln!(&stream, "{SHOW}");
+                    show();
+                }
+                RESTART if restart() => {
+                    let _ = writeln!(&stream, "{RESTART}");
+                }
+                _ => {}
             }
         }
     });
@@ -138,7 +278,7 @@ mod tests {
             panic!("the first copy runs")
         };
         let (shown, heard) = mpsc::channel();
-        listen(listener, move || shown.send(()).unwrap());
+        listen(listener, move || shown.send(()).unwrap(), || false);
         assert!(matches!(claim(dir.path()), Claim::Other));
         heard.recv().unwrap();
     }
@@ -194,6 +334,74 @@ mod tests {
         running.join().unwrap();
         assert!(matches!(new.recv_timeout(Duration::from_secs(60)).unwrap(), Claim::First { listener: Some(_), lock: Some(_) }), "then it runs");
         assert!(heard.try_iter().all(|line| line.trim() != SHOW), "the old copy was never asked to show itself");
+    }
+
+    /// A new build started with `--replace` has the copy running open it and close (2026-12-28: the running copy had to
+    /// be closed by hand before the new one started, or the new one only showed the old one's window). What it opens
+    /// comes from the data folder alone, never the port.
+    #[test]
+    fn a_new_build_replaces_the_copy_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let next = Next { program: PathBuf::from("/build/taskproxy-native"), args: vec![String::from("--backend"), String::from("winit")] };
+        let wait = Duration::from_secs(60);
+        assert_eq!(replace(dir.path(), &next, wait), Replaced::NoneRuns);
+        assert!(!dir.path().join(NEXT_FILE).exists());
+
+        // The copy running: it stops taking connections once asked, as its process ending does
+        let old = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        std::fs::write(dir.path().join(FILE), old.local_addr().unwrap().port().to_string()).unwrap();
+        let path = dir.path().to_path_buf();
+        let running = std::thread::spawn(move || {
+            for stream in old.incoming().flatten() {
+                if read_short_line(&stream).unwrap_or_default().trim() == RESTART {
+                    let taken = take_next(&path);
+                    let _ = writeln!(&stream, "{RESTART}");
+                    return taken;
+                }
+            }
+            None
+        });
+        assert_eq!(replace(dir.path(), &next, wait), Replaced::Closed);
+        assert_eq!(running.join().unwrap(), Some(next.clone()));
+        assert!(!dir.path().join(NEXT_FILE).exists(), "asked for once");
+
+        // Asked, one that never closes is said to still run
+        let Claim::First { listener: Some(listener), lock: Some(_lock) } = claim(dir.path()) else { panic!("this one runs") };
+        let (said, heard) = mpsc::channel();
+        struct Said(Mutex<mpsc::Sender<crate::ui::UiMessage>>);
+        impl crate::ui::UiSender for Said {
+            fn send(&self, message: crate::ui::UiMessage) {
+                self.0.lock().unwrap().send(message).unwrap();
+            }
+        }
+        hear(listener, Some(dir.path().to_path_buf()), std::sync::Arc::new(Said(Mutex::new(said))));
+        assert!(!ask(dir.path(), RESTART), "with nothing to open in the data folder, it stays");
+        assert_eq!(replace(dir.path(), &next, Duration::ZERO), Replaced::StillRuns);
+        assert_eq!(heard.recv().unwrap(), crate::ui::UiMessage::CloseRequested, "closed as its close button does");
+        assert!(heard.try_recv().is_err(), "asked to close once");
+        assert_eq!(NEXT.lock().unwrap().take(), Some(next));
+    }
+
+    /// A copy from before it could be asked is left to be closed by hand.
+    #[test]
+    fn a_copy_that_cant_be_asked_is_said_to_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let Claim::First { listener: Some(listener), lock: Some(_lock) } = claim(dir.path()) else { panic!("the first runs") };
+        listen(listener, || {}, || false);
+        let next = Next { program: PathBuf::from("/build/new"), args: Vec::new() };
+        assert_eq!(replace(dir.path(), &next, Duration::ZERO), Replaced::CantBeAsked);
+        assert!(!dir.path().join(NEXT_FILE).exists());
+    }
+
+    /// The build opened waits for this copy to end, and isn't started to replace it again.
+    #[test]
+    fn the_build_opened_is_told_it_replaces_this_copy() {
+        let args = args_without_replace(["app", "--replace", "--backend", "gtk"].into_iter().map(String::from));
+        assert_eq!(args, ["--backend", "gtk"]);
+        let command = command_for(&Next { program: PathBuf::from("/build/new"), args }, &[(String::from("APPDIR"), None)]);
+        let env: Vec<_> = command.get_envs().map(|(name, value)| (name.to_str().unwrap(), value.and_then(|v| v.to_str()))).collect();
+        assert_eq!(env, [("APPDIR", None), (REPLACES, Some("1"))]);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--backend", "gtk"]);
     }
 
     #[test]

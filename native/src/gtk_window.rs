@@ -65,8 +65,7 @@ pub fn run(
     let _ = host.ui.set(ui.clone());
     crate::ui::close_on_signals(ui.clone());
     if let Some(listener) = listener {
-        let ui = ui.clone();
-        crate::single::listen(listener, move || ui.send(UiMessage::Show));
+        crate::single::hear(listener, app.data_dir().ok(), ui.clone());
     }
     let wake: Arc<dyn Fn() + Send + Sync> = {
         let ui = ui.clone();

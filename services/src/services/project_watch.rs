@@ -68,10 +68,9 @@ pub(crate) fn set_shown_repo(app: &AppCtx, screen: u64, shown: Option<(PathBuf, 
     crate::app::spawn(async move { look_at_heads(&app).await });
 }
 
-/// What's checked out in the repo at `folder`: its branch, that branch's commit, and the commit of the branch it
+/// What's checked out in a repo: its branch, that branch's commit, and the commit of the branch it
 /// tracks, as last fetched. None when it can't be read, as while git is writing it.
-fn head_of(folder: &Path) -> Option<String> {
-    let repository = crate::common::open_repo(folder).ok()?;
+pub(crate) fn head_of(repository: &git2::Repository) -> Option<String> {
     let head = repository.find_reference("HEAD").ok()?;
     let branch = head.symbolic_target().ok().flatten().unwrap_or_default().to_string();
     let commit = head.resolve().ok().and_then(|at| at.target());
@@ -85,7 +84,7 @@ async fn look_at_heads(app: &AppCtx) {
         Ok(repos) if !repos.is_empty() => repos.iter().map(|(screen, repo)| (*screen, repo.clone())).collect(),
         _ => return,
     };
-    let read = task::spawn_blocking(move || shown.into_iter().filter_map(|(screen, repo)| head_of(&repo.folder).map(|head| (screen, repo, head))).collect::<Vec<_>>()).await;
+    let read = task::spawn_blocking(move || shown.into_iter().filter_map(|(screen, repo)| crate::common::open_repo(&repo.folder).ok().and_then(|repository| head_of(&repository)).map(|head| (screen, repo, head))).collect::<Vec<_>>()).await;
     let mut changed = BTreeSet::new();
     if let Ok(mut repos) = app.state::<ShownRepos>().0.lock() {
         for (screen, was, head) in read.unwrap_or_default() {

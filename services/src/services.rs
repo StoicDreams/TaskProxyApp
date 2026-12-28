@@ -59,6 +59,7 @@ pub(crate) mod page_scripts;
 pub mod performance;
 pub(crate) mod project_env;
 pub(crate) mod project_icons;
+pub(crate) mod git_watch;
 pub(crate) mod project_watch;
 pub(crate) mod projects;
 pub(crate) mod runs;

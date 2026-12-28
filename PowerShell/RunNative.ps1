@@ -6,12 +6,14 @@ Builds and runs the native app (native/), and builds and runs it again whenever 
 For trying the native app as it's converted. It watches:
 - the Rust and the app's pages (native/src, native/d, services/src, and Fabric UI's sources when its checkout is beside
   this one, which the project's local patch builds from).
-After a change settles, it builds; only once the build works is the app running closed and the new one started, so a
-build that fails leaves the app before it running, and says why. A build stuck linking (rust-lld has been seen to sit
+The app keeps running while a build is made. Only once the build works is it closed and the new one opened, whichever
+copy it is and however it was started, so a build that fails leaves it running, and says why. A build stuck linking (rust-lld has been seen to sit
 for an hour where a retry links in seconds) is stopped and tried once more.
 
-The app is closed as its window would be (it saves first), and only forced when it doesn't end. Press Ctrl+C to stop
-watching; the app keeps running until closed.
+The app is closed as its window would be: it saves first, then opens the new build itself. So this can be run in Task
+Proxy's own Terminals too: it builds, and the app closes (ending this script with it) and opens again. Run there, it
+doesn't watch: run it again for the next build. Elsewhere, press Ctrl+C to stop watching; the app keeps running until
+closed.
 
 .PARAMETER Backend
 The window to run on Linux: gtk (the default) or winit.
@@ -114,31 +116,33 @@ function Build-Latest {
     $true
 }
 
-$app = $null
-function Stop-App {
-    if (-not $script:app -or $script:app.HasExited) { return }
-    Write-Step 'Closing the app (it saves first)...'
-    if ($IsWindows) {
-        $null = $script:app.CloseMainWindow()
-    } else {
-        & kill -s TERM $script:app.Id 2>$null
+# The program to run for the one built: on Windows a copy of it, since a program running there can't be written over, so
+# the next build would fail while the app runs. The copy an app before runs from is passed over the same way.
+function Get-Runnable([string]$binary, [bool]$copied) {
+    if (-not $copied) { return $binary }
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($binary)
+    foreach ($number in 1..3) {
+        $copy = Join-Path (Split-Path $binary -Parent) "$name-run$number$([System.IO.Path]::GetExtension($binary))"
+        try {
+            [System.IO.File]::Copy($binary, $copy, $true)
+            return $copy
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            continue
+        }
     }
-    if (-not $script:app.WaitForExit(8000)) {
-        Write-Step 'The app did not close: ending it.' 'Yellow'
-        $script:app.Kill($true)
-        $script:app.WaitForExit()
-    }
+    throw "No copy of $binary could be made to run: close the Task Proxy running, then run this again."
 }
 
+# Opens the app built. A copy running is asked to close by the new one (--replace), and opens it once it has saved.
 function Start-App {
     $binary = Join-Path $root ('target/debug/taskproxy-native' + $(if ($IsWindows) { '.exe' } else { '' }))
-    $arguments = if ($Backend -eq 'winit') { @('--backend', 'winit') } else { @() }
-    Write-Step 'Starting the native app.' 'Green'
-    $script:app = if ($arguments.Count) {
-        Start-Process -FilePath $binary -ArgumentList $arguments -WorkingDirectory ([WildcardPattern]::Escape($native)) -PassThru
-    } else {
-        Start-Process -FilePath $binary -WorkingDirectory ([WildcardPattern]::Escape($native)) -PassThru
-    }
+    $arguments = @('--replace')
+    if ($Backend -eq 'winit') { $arguments += '--backend', 'winit' }
+    Write-Step 'Opening the native app, in place of the one running.' 'Green'
+    $started = Start-Process -FilePath (Get-Runnable $binary $IsWindows) -ArgumentList $arguments -WorkingDirectory ([WildcardPattern]::Escape($native)) -PassThru
+    $handle = $started.Handle  # (Kept, so the exit code can be read on Windows)
+    # (It ends once the app running has closed; with none running, it's the app, and stays)
+    if ($started.WaitForExit(5000) -and $started.ExitCode -ne 0) { Write-Step 'The new app did not open: see above.' 'Yellow' }
 }
 
 if (-not (Build-Latest)) { exit 1 }
@@ -147,7 +151,8 @@ if ($BuildOnly) {
     exit 0
 }
 Start-App
-if ($NoWatch) { exit 0 }
+# (In Task Proxy's Terminals, the app closing ends this script)
+if ($NoWatch -or $env:TASKPROXY_RUN) { exit 0 }
 
 Write-Step 'Watching for changes. Ctrl+C stops watching (the app keeps running).'
 while ($true) {
@@ -164,9 +169,6 @@ while ($true) {
             $newest = [datetime]::UtcNow
         }
     } while (([datetime]::UtcNow - $newest) -lt $settle)
-    if (Build-Latest) {
-        Stop-App
-        Start-App
-    }
+    if (Build-Latest) { Start-App }
     Write-Step 'Watching for changes.'
 }

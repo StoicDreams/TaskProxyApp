@@ -1178,7 +1178,7 @@ pub(crate) async fn get_project_git_status(
     // the slowest.
     let each = app_handle.clone();
     Ok(run_together_each(jobs, move |path, status| {
-        crate::events::send(&each, PROJECT_GIT_STATUS, serde_json::json!({ "path": path, "status": status }));
+        super::git_watch::send(&each, path, Some(status.clone()), false);
     })
     .await)
 }
@@ -1348,14 +1348,17 @@ fn project_git_status(
     ignored: &std::collections::HashSet<String>,
     selected: Option<&str>,
 ) -> Option<ProjectGitStatus> {
+    repo_git_status(root, &chosen_repo(root, selected)?, ignored)
+}
+
+/// The selected repo of the project at `root`, or its first when none is or the one selected is gone.
+pub(crate) fn chosen_repo(root: &Path, selected: Option<&str>) -> Option<String> {
     if !root.is_dir() {
         return None;
     }
-    let repos = find_git_repos(root);
-    let repo = selected
-        .and_then(|selected| repos.iter().find(|repo| repo.as_str() == selected))
-        .or_else(|| repos.first())?;
-    repo_git_status(root, repo, ignored)
+    let mut repos = find_git_repos(root);
+    let at = selected.and_then(|selected| repos.iter().position(|repo| repo == selected)).unwrap_or(0);
+    (at < repos.len()).then(|| repos.swap_remove(at))
 }
 
 /// Changed files and commits ahead of and behind the last fetch for one repo in a project.
