@@ -44,11 +44,24 @@ const PAGE: usize = 3;
 const PART_NAMES: [&str; 4] = ["Navigation", "Favorites bar", "Terminals", "Page"];
 
 /// Whether area `at` draws again after a frame of area `from` (None: asked from elsewhere): only after a frame with
-/// input (`changed`), never its own. What one area's input changes shows in the others at once: a nav link's new page
+/// input (`changed`), never its own (`draw_after_input` does that). What one area's input changes shows in the others at once: a nav link's new page
 /// and its title in the bar (2026-12-08: the header kept the last page's title for seconds, until something else
 /// drew it). Tools and the nav draw again only while shown, which the caller checks.
 fn redraws_after(at: usize, from: Option<usize>, changed: bool) -> bool {
     changed && from != Some(at)
+}
+
+/// After a frame of `area` with input, draws it once more (that frame has none, so it's the last): what's drawn before
+/// the widget that took the input shows what it changed (`crate::ui::had_input`). Asked for once this frame is done.
+fn draw_after_input(area: &fabric_gtk::WeakFabricArea, changed: bool) {
+    if changed {
+        let area = area.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(area) = area.upgrade() {
+                area.redraw();
+            }
+        });
+    }
 }
 
 pub fn run(
@@ -340,6 +353,7 @@ pub fn run(
         let (sync_views, sync_sites, this, page, shell) = (sync_views.clone(), sync_sites.clone(), area.downgrade(), native_page.downgrade(), shell.clone());
         area.on_output(move |_| {
             let changed = this.upgrade().is_some_and(|a| a.last_frame_had_input());
+            draw_after_input(&this, changed);
             // (Each area's frame time, while Graphics measures frames: GTK lays out, draws and shows it in one)
             if crate::graphics::measuring()
                 && let Some(area) = this.upgrade()
@@ -558,6 +572,7 @@ fn sync_help(shell: &Rc<RefCell<Shell>>, slot: &Rc<RefCell<Option<HelpWindow>>>,
                 let (page, this) = (page.clone(), area.downgrade());
                 move |_| {
                     if this.upgrade().is_some_and(|a| a.last_frame_had_input()) {
+                        draw_after_input(&this, true);
                         page.redraw();
                     }
                 }

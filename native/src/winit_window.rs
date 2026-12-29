@@ -419,6 +419,7 @@ impl App {
         let size = main.size();
         let began = Instant::now();
         let input = main.input.take(self.start.elapsed().as_secs_f64());
+        let had_input = crate::ui::had_input(&input);
         let shell = &mut self.shell;
         let out = main
             .ctx
@@ -468,7 +469,7 @@ impl App {
                 }
             });
         }
-        if out.needs_repaint {
+        if out.needs_repaint || had_input {
             main.window.request_redraw();
         }
         self.main_next = next_frame(&out, &shown, Instant::now());
@@ -545,13 +546,14 @@ impl App {
         help.fit(gpu);
         let size = help.size();
         let input = help.input.take(self.start.elapsed().as_secs_f64());
+        let had_input = crate::ui::had_input(&input);
         let shell = &mut self.shell;
         let out = help.ctx.run(input, Rect::from_min_size(vec2(0.0, 0.0), size), |ui| shell.help_window_ui(ui));
         let under = help.ctx.theme.popup_bg;
         let shown = help.present(gpu, &out, under);
         let focused = help.ctx.focused();
         help.input.apply_output(&help.window, &out, focused);
-        if out.needs_repaint {
+        if out.needs_repaint || had_input {
             help.window.request_redraw();
         }
         self.help_next = next_frame(&out, &shown, Instant::now());

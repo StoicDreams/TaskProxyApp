@@ -1,5 +1,5 @@
 {
-  "checked": 1798418964987,
+  "checked": 1798561154373,
   "dependencies": [
     {
       "current": "1.0.157",
@@ -185,13 +185,13 @@
       "vulnerable": []
     },
     {
-      "current": "0.1.107",
+      "current": "0.1.108",
       "dev": false,
       "file": "native/Cargo.toml",
-      "inRange": "0.1.107",
+      "inRange": "0.1.108",
       "manager": "cargo",
       "name": "fabric_ui",
-      "newest": "0.1.107",
+      "newest": "0.1.108",
       "notices": [],
       "range": "0.1.107",
       "step": "",
@@ -1031,15 +1031,15 @@
       "current": "0.13.5",
       "dev": false,
       "file": "services/Cargo.toml",
-      "inRange": "0.13.5",
+      "inRange": "0.13.6",
       "manager": "cargo",
       "name": "reqwest",
-      "newest": "0.13.5",
+      "newest": "0.13.6",
       "notices": [],
       "range": "0.13",
-      "step": "",
-      "update": null,
-      "updateInRange": null,
+      "step": "patch",
+      "update": "cargo update -p reqwest --precise 0.13.6",
+      "updateInRange": "cargo update -p reqwest --precise 0.13.6",
       "vulnerable": []
     },
     {

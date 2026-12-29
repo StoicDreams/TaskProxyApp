@@ -4492,7 +4492,7 @@ zbus_names
 
 zbus_utils
   Licence: MIT
-  By: Zeeshan Ali Khan <zeeshanak@gnome.org>, turbocooler <turbocooler@cocaine.ninja>
+  By: Zeeshan Ali Khan <zeenix@z-gala.xyz>, turbocooler <turbocooler@cocaine.ninja>
   Source: https://github.com/z-galaxy/zbus/
   Texts: [480] LICENSE
 
@@ -4585,7 +4585,7 @@ zoter
 
 zruntime
   Licence: MIT
-  By: Zeeshan Ali Khan <zeeshanak@gnome.org>
+  By: Zeeshan Ali Khan <zeenix@z-gala.xyz>
   Source: https://github.com/z-galaxy/zruntime
   Texts: [489] LICENSE
 
@@ -28203,9 +28203,10 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-The broadcast channel (`src/broadcast.rs`), its tests (`src/tests/broadcast.rs`) and its
-benchmark (`benches/broadcast.rs`) come from the async-broadcast crate
-(https://github.com/smol-rs/async-broadcast), under the license above and this notice:
+The broadcast channel (`src/broadcast/` and `src/sync/broadcast.rs`), its tests
+(`src/tests/broadcast.rs`) and its benchmark (`benches/broadcast.rs`) come from the
+async-broadcast crate (https://github.com/smol-rs/async-broadcast), under the license above and
+this notice:
 
 Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 

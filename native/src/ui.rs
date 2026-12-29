@@ -52,6 +52,14 @@ pub trait UiSender: Send + Sync {
     fn send(&self, message: UiMessage);
 }
 
+/// Whether a frame's input (a key, text, a button, the wheel) may have changed what the app shows. What's drawn before
+/// the widget that took it only shows the change in the frame after, so that one is drawn at once: else the change
+/// waits for whatever draws next, as the pointer moving (2026-12-29: remote screens left clicks unshown).
+pub fn had_input(input: &fabric_ui::UiInput) -> bool {
+    let changed = |b: &fabric_ui::ButtonState| b.pressed || b.released;
+    !input.events.is_empty() || changed(&input.primary) || changed(&input.secondary) || input.wheel != fabric_ui::Vec2::ZERO || input.other_presses > 0
+}
+
 /// Runs a command's work on the app's runtime: in order with the others when it's a data patch (`patch_app_data`,
 /// `patch_project_data`, `ordered`), so two quick changes to one value land in the order made
 /// (`taskproxy::app::spawn_ordered`), else on its own.
@@ -185,5 +193,24 @@ mod settle_tests {
         assert_eq!(super::page_written(dir.path()), None);
         std::fs::write(dir.path().join("a.md"), "whole").unwrap();
         assert_eq!(super::page_written(dir.path()), Some(dir.path().join("a.md")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame that may have changed something is followed by another; the pointer moving alone, or a button held,
+    /// isn't (areas would draw without end).
+    #[test]
+    fn only_input_that_may_change_something_draws_again() {
+        use fabric_ui::{ButtonState, InputEvent, Key, UiInput, vec2};
+        let held = ButtonState { down: true, ..ButtonState::default() };
+        assert!(!had_input(&UiInput::default()));
+        assert!(!had_input(&UiInput { pointer: Some(vec2(4.0, 4.0)), primary: held, ..UiInput::default() }));
+        assert!(had_input(&UiInput { primary: ButtonState { released: true, ..ButtonState::default() }, ..UiInput::default() }));
+        assert!(had_input(&UiInput { secondary: ButtonState { pressed: true, ..held }, ..UiInput::default() }));
+        assert!(had_input(&UiInput { events: vec![InputEvent::Key(Key::Enter)], ..UiInput::default() }));
+        assert!(had_input(&UiInput { wheel: vec2(0.0, 3.0), ..UiInput::default() }));
     }
 }

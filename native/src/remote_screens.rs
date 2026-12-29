@@ -9,7 +9,7 @@
 //! own controls (updates) are left out.
 
 use fabric_ui::remote::{FrameEncoder, web_key};
-use fabric_ui::{Context, InputEvent, InputQueue, Modifiers, Rect, UiInput, Vec2, vec2};
+use fabric_ui::{Context, InputEvent, InputQueue, Modifiers, Rect, Ui, UiInput, Vec2, vec2};
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use taskproxy::app::{AppCtx, BoxFuture};
+use taskproxy::app::{AppCtx, BoxFuture, BrowserAsk};
 use taskproxy::remote::screens::{ScreenFrame, Screens};
 
 thread_local! {
@@ -175,7 +175,6 @@ impl Screens for NativeScreens {
 
 /// One screen's state on its thread.
 struct Screen {
-    shell: crate::shell::Shell,
     ctx: Context,
     queue: InputQueue,
     held: UiInput,
@@ -267,38 +266,86 @@ fn apply(queue: &mut InputQueue, held: &mut UiInput, ctx: &mut Context, size: &m
 }
 
 impl Screen {
-    /// Draws a frame with what waits; notes whether it shows anything new.
-    fn draw(&mut self) {
+    fn new(size: [f32; 2], pixels_per_point: f32) -> Screen {
+        let mut ctx = Context::new();
+        // The system's fonts, as the window has them (a test's screen draws with the bundled ones only: the same on
+        // every computer)
+        ctx.fonts.set_system_fonts(!cfg!(test));
+        ctx.set_pixels_per_point(pixels_per_point);
+        Screen {
+            ctx,
+            queue: InputQueue::new(),
+            held: UiInput::default(),
+            size,
+            encoder: FrameEncoder::new(),
+            seq: 0,
+            changed: true,
+            started: Instant::now(),
+            again: None,
+            out: None,
+        }
+    }
+
+    /// Draws a frame of `ui` with what waits, noting when the next is due: true when that's at once, as input waits
+    /// for a frame of its own, or this one had some (`crate::ui::had_input`).
+    fn draw(&mut self, ui: &mut dyn FnMut(&mut Ui, Vec2)) -> bool {
         self.held.time = self.started.elapsed().as_secs_f64();
         let input = self.queue.take(&mut self.held);
+        let at_once = crate::ui::had_input(&input) || self.queue.has_events();
         let size = vec2(self.size[0], self.size[1]);
-        let shell = &mut self.shell;
-        let out = self.ctx.run(input, Rect::from_min_size(Vec2::ZERO, size), |ui| shell.window_ui(ui, size));
+        let mut out = self.ctx.run(input, Rect::from_min_size(Vec2::ZERO, size), |u| ui(u, size));
         self.held.end_frame();
-        self.again = if out.needs_repaint {
-            Some(Instant::now() + FRAME)
+        let now = Instant::now();
+        self.again = if at_once {
+            Some(now)
+        } else if out.needs_repaint {
+            Some(now + FRAME)
         } else {
-            out.repaint_after.map(|after| self.started + Duration::from_secs_f64(after.max(0.0)))
+            out.repaint_delay().map(|wait| now + wait)
         };
+        // A link opened or text copied in a frame the browser never had goes with the next
+        if let Some(unsent) = self.out.take() {
+            out.open_url = out.open_url.or(unsent.open_url);
+            out.copied_text = out.copied_text.or(unsent.copied_text);
+        }
         self.out = Some(out);
         self.changed = true;
+        at_once
+    }
+
+    /// Draws until what was done shows whole, so the browser gets that and not the frames on the way, for no longer
+    /// than a few frames' time: the rest goes on after what else the browser asks.
+    fn draw_settled(&mut self, ui: &mut dyn FnMut(&mut Ui, Vec2)) {
+        let by = Instant::now() + FRAME * 3;
+        while self.draw(ui) && Instant::now() < by {}
+    }
+
+    /// Draws once more in a frame's time: what a service answered is taken in by the part showing it, which may be
+    /// drawn after another that shows it too.
+    fn draw_again_soon(&mut self) {
+        let soon = Instant::now() + FRAME;
+        self.again = Some(self.again.map_or(soon, |again| again.min(soon)));
     }
 
     /// The next frame for a browser that has every one up to `since`: the frame's bytes (all of it when the browser
     /// has another than the last sent), and what the screen asked of the browser. None while nothing is new.
-    fn next(&mut self, since: u64, app: &AppCtx) -> Option<ScreenFrame> {
+    fn next(&mut self, since: u64, asks: Vec<BrowserAsk>) -> Option<ScreenFrame> {
         if since != self.seq {
             // The browser missed a frame (or is new): it gets everything again
             self.encoder = FrameEncoder::new();
             self.changed = true;
         }
-        let asks = app.take_browser_asks();
         let ppp = self.ctx.pixels_per_point();
         let frame = match (&self.out, self.changed) {
             (Some(out), true) => self.encoder.encode(out, &mut self.ctx.fonts, self.size, ppp),
             _ => None,
         };
         self.changed = false;
+        // (Said once: not again with a later frame, or this one sent whole again)
+        if let Some(out) = &mut self.out {
+            out.open_url = None;
+            out.copied_text = None;
+        }
         if frame.is_none() && asks.is_empty() {
             return None;
         }
@@ -308,26 +355,11 @@ impl Screen {
 }
 
 fn run(app: AppCtx, size: [f32; 2], pixels_per_point: f32, receiver: Receiver<Message>, wake: Arc<dyn Fn() + Send + Sync>) {
-    let mut ctx = Context::new();
-    // The system's fonts, as the window has them (a test's screen draws with the bundled ones only: the same on every
-    // computer)
-    ctx.fonts.set_system_fonts(!cfg!(test));
-    ctx.set_pixels_per_point(pixels_per_point);
-    let mut s = Screen {
-        shell: crate::shell::Shell::new(app.clone(), wake),
-        ctx,
-        queue: InputQueue::new(),
-        held: UiInput::default(),
-        size,
-        encoder: FrameEncoder::new(),
-        seq: 0,
-        changed: true,
-        started: Instant::now(),
-        again: None,
-        out: None,
-    };
-    s.shell.open_remote();
-    s.draw();
+    let mut s = Screen::new(size, pixels_per_point);
+    let mut shell = crate::shell::Shell::new(app.clone(), wake);
+    shell.open_remote();
+    let mut ui = |ui: &mut Ui, size: Vec2| shell.window_ui(ui, size);
+    s.draw(&mut ui);
     // The request waiting for a frame: the frame the browser has, where the answer goes, and when to answer anyway
     let mut waiting: Option<(u64, Reply, Instant)> = None;
     let mut asked = Instant::now();
@@ -341,7 +373,7 @@ fn run(app: AppCtx, size: [f32; 2], pixels_per_point: f32, receiver: Receiver<Me
         if let Some((_, _, by)) = &waiting {
             until = until.min(*by);
         }
-        let mut dirty = false;
+        let (mut dirty, mut woken) = (false, false);
         match receiver.recv_timeout(until.saturating_duration_since(now)) {
             Ok(Message::Input(input)) => {
                 apply_input(&mut s, &input);
@@ -355,7 +387,7 @@ fn run(app: AppCtx, size: [f32; 2], pixels_per_point: f32, receiver: Receiver<Me
                 }
                 waiting = Some((since, reply, Instant::now() + POLL_WAIT));
             }
-            Ok(Message::Wake) => dirty = true,
+            Ok(Message::Wake) => woken = true,
             Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -366,7 +398,7 @@ fn run(app: AppCtx, size: [f32; 2], pixels_per_point: f32, receiver: Receiver<Me
                     apply_input(&mut s, &input);
                     dirty = true;
                 }
-                Message::Wake => dirty = true,
+                Message::Wake => woken = true,
                 Message::Frame(since, reply) => {
                     asked = Instant::now();
                     if let Some((seq, old, _)) = waiting.take() {
@@ -377,11 +409,14 @@ fn run(app: AppCtx, size: [f32; 2], pixels_per_point: f32, receiver: Receiver<Me
                 Message::Close => return,
             }
         }
-        if dirty || s.again.is_some_and(|again| again <= Instant::now()) || s.queue.has_events() {
-            s.draw();
+        if dirty || woken || s.again.is_some_and(|again| again <= Instant::now()) {
+            s.draw_settled(&mut ui);
+            if woken {
+                s.draw_again_soon();
+            }
         }
         if let Some((since, reply, by)) = waiting.take() {
-            match s.next(since, &app) {
+            match s.next(since, app.take_browser_asks()) {
                 Some(frame) => {
                     let _ = reply.send(Ok(frame));
                 }
@@ -433,6 +468,74 @@ mod tests {
         assert!(d, "the atlas whole again");
         screens.close(id);
         assert!(screens.input(id, json!({})).is_err());
+    }
+
+    /// A screen over a button that counts its presses, with the count shown above it, and the button's middle.
+    fn counting(count: &mut u32) -> impl FnMut(&mut Ui, Vec2) {
+        move |ui, _| {
+            ui.label(&format!("Pressed {count}"));
+            if ui.button("Press").clicked() {
+                *count += 1;
+            }
+        }
+    }
+
+    fn shows(s: &Screen, label: &str) -> bool {
+        s.out.as_ref().is_some_and(|out| out.access.find_label(label).is_some())
+    }
+
+    /// Clicks sent together, and what they changed above the button that took them, are in the frame the browser gets
+    /// (2026-12-29: a choice made in a browser didn't show until something else was clicked).
+    #[test]
+    fn what_a_click_changes_shows_without_another() {
+        let mut s = Screen::new([300.0, 200.0], 1.0);
+        let mut count = 0;
+        let mut ui = counting(&mut count);
+        s.draw_settled(&mut ui);
+        assert!(shows(&s, "Pressed 0"));
+        assert!(s.next(0, Vec::new()).is_some());
+        let at = s.out.as_ref().unwrap().access.find_label("Press").unwrap().rect.center();
+        let button = |down: bool| json!({ "t": "button", "b": 0, "down": down, "x": at.x, "y": at.y });
+        apply_input(&mut s, &json!({ "events": [button(true), button(false), button(true), button(false)] }));
+        // (Each draw_settled stops after a few frames' time on a slow computer, asking to go on at once)
+        s.draw_settled(&mut ui);
+        while s.again.is_some_and(|again| again <= Instant::now()) {
+            s.draw_settled(&mut ui);
+        }
+        assert!(shows(&s, "Pressed 2"), "{}", s.out.as_ref().unwrap().access.dump());
+        assert!(s.next(1, Vec::new()).is_some_and(|f| f.frame.is_some()));
+    }
+
+    /// A frame asked for in a while is due that long after the frame that asked, however long the screen has been open
+    /// (2026-12-29: counted from its start, it was always due, so the screen drew without pause).
+    #[test]
+    fn a_frame_asked_for_later_waits() {
+        let mut s = Screen::new([300.0, 200.0], 1.0);
+        s.started = Instant::now().checked_sub(Duration::from_secs(900)).unwrap_or(s.started);
+        let began = Instant::now();
+        assert!(!s.draw(&mut |ui, _| ui.ctx().request_repaint_after(600.0)));
+        assert!(s.again.is_some_and(|again| again >= began + Duration::from_secs(600)));
+        // Woken by a service, it draws once more soon
+        s.draw_again_soon();
+        assert!(s.again.is_some_and(|again| again <= Instant::now() + FRAME));
+    }
+
+    /// A link opened in a frame drawn over before the browser asked for one still opens there, once.
+    #[test]
+    fn a_link_opened_reaches_the_browser_once() {
+        let mut s = Screen::new([300.0, 200.0], 1.0);
+        let mut ui = |ui: &mut Ui, _: Vec2| {
+            ui.label("Text");
+        };
+        s.draw(&mut ui);
+        s.out.as_mut().unwrap().open_url = Some(String::from("https://example.com"));
+        s.draw(&mut ui);
+        let mut decoder = FrameDecoder::new();
+        let first = s.next(0, Vec::new()).unwrap();
+        assert_eq!(decoder.decode(&first.frame.unwrap()).unwrap().state.open_url.as_deref(), Some("https://example.com"));
+        // (Sent whole again, as to a browser that missed it)
+        let again = s.next(0, Vec::new()).unwrap();
+        assert_eq!(FrameDecoder::new().decode(&again.frame.unwrap()).unwrap().state.open_url, None);
     }
 
     /// A screen that ended by itself (nobody asked for its frames) stayed in the list of open screens for good.
