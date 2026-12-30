@@ -1,5 +1,5 @@
 //! Highlighting for the File Explorer's editor (`native/src/files.rs`) and page code blocks, with Fabric Highlighter and
-//! the syntaxes Fabric Syntax bundles (bat's, and our PowerShell and Proxy Terminal syntaxes), compiled into the app.
+//! the syntaxes Fabric Syntax bundles (bat's, and our PowerShell, Proxy Terminal and Razor syntaxes), compiled into the app.
 //!
 //! The window opens a document with its text, then sends each edit as the lines it replaced, so a keystroke never
 //! sends the whole file. It asks for the tokens of the lines in view. Highlighting a line needs where it stood at the
@@ -559,6 +559,26 @@ mod tests {
             assert!(condition.contains(&(expected.0.into(), expected.1)), "{expected:?} in {condition:?}");
         }
         assert_eq!(syntax_for("Publish.proxsh", ""), "Proxy Terminal");
+    }
+
+    /// Blazor's components and ASP.NET's views: the markup, the C# in it, and the markup in that.
+    #[test]
+    fn razor_gets_its_classes() {
+        assert_eq!(syntax_for("Pages/Index.cshtml", ""), "Razor");
+        let text = "@if (Render is not null)\n{\n    <MudAlert Dense=\"true\" @onclick=\"() => Close(1)\">\n        @Render\n    </MudAlert>\n    return;\n}";
+        let runs = tokens("Alert.razor", text);
+        let lines: Vec<_> = text.split('\n').zip(&runs).map(|(line, runs)| classed(line, runs)).collect();
+        let has = |line: usize, text: &str, class: &'static str| assert!(lines[line].contains(&(text.into(), class)), "{text} {class}: {:?}", lines[line]);
+        has(0, "@if", "keyword");
+        has(2, "MudAlert", "tag");
+        has(2, "Dense", "attr");
+        has(2, "\"true\"", "string");
+        has(2, "@onclick", "attr");
+        has(2, "Close", "function");
+        has(2, "1", "number");
+        has(3, "Render", "variable");
+        has(4, "MudAlert", "tag");
+        has(5, "return", "keyword");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-  "checked": 1798561154373,
+  "checked": 1798648844146,
   "dependencies": [
     {
       "current": "1.0.157",
@@ -410,13 +410,13 @@
       "vulnerable": []
     },
     {
-      "current": "0.58.2",
+      "current": "0.58.3",
       "dev": false,
       "file": "native/Cargo.toml",
-      "inRange": "0.58.2",
+      "inRange": "0.58.3",
       "manager": "cargo",
       "name": "wry",
-      "newest": "0.58.2",
+      "newest": "0.58.3",
       "notices": [],
       "range": "0.58.2",
       "step": "",
@@ -1028,7 +1028,7 @@
       "vulnerable": []
     },
     {
-      "current": "0.13.5",
+      "current": "0.13.6",
       "dev": false,
       "file": "services/Cargo.toml",
       "inRange": "0.13.6",
@@ -1037,9 +1037,9 @@
       "newest": "0.13.6",
       "notices": [],
       "range": "0.13",
-      "step": "patch",
-      "update": "cargo update -p reqwest --precise 0.13.6",
-      "updateInRange": "cargo update -p reqwest --precise 0.13.6",
+      "step": "",
+      "update": null,
+      "updateInRange": null,
       "vulnerable": []
     },
     {
