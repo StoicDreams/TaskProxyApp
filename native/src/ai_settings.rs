@@ -1079,7 +1079,7 @@ impl AiSettings {
         ));
         let id = card.provider["id"].as_str().unwrap_or_default().to_string();
         let args = json!({ "model": { "provider": id, "model": model["id"] } });
-        self.call("ai_test", args, move |r| Some(Incoming::Tested(id, r.map(|reply| format!("{shown} answered: {}", reply.as_str().map(String::from).unwrap_or_else(|| reply.to_string()))))));
+        self.call("ai_test", args, move |r| Some(Incoming::Tested(id, r.map(|reply| format!("{shown} answered: {}", reply.as_str().map(String::from).unwrap_or_else(|| reply.to_string()))).map_err(|err| format!("{err} ({shown} was asked. Uncheck it to test with the next model.)")))));
     }
 
     /// Runs a setup step's command in Terminals, where it can be watched and answered.

@@ -410,7 +410,7 @@ checksum = "4f8abc12baad266b1c8cec146854c195b5864b4221d4b2ca7296a7ae82d9e451"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -445,7 +445,7 @@ checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -746,7 +746,7 @@ checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -1534,7 +1534,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -1677,7 +1677,7 @@ dependencies = [
  "defmt-parser",
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -1899,7 +1899,7 @@ checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -2563,7 +2563,7 @@ checksum = "ea5190182e6915eb873ddbc16e23b711b6eb1f9c00a0d0a3a91b5f6228475225"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -2661,7 +2661,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -2983,7 +2983,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -3109,7 +3109,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -3807,7 +3807,7 @@ dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -3852,7 +3852,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "simd_cesu8",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -4747,7 +4747,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -5208,7 +5208,7 @@ checksum = "69b95b14a57dba1226deefbd9a1199f14bd1e8fbe47f87166ce2af627c8f7842"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -5532,7 +5532,7 @@ checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -5889,7 +5889,7 @@ checksum = "95f8b8ffcb4c8e5ef7695698d0ee8a9dc338bd3b024504b0ed8ddb1f9f6867ba"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -6752,7 +6752,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -6776,7 +6776,7 @@ checksum = "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -7228,9 +7228,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.13"
+version = "3.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af4b03738931e2778b1086eb155f0d5a82e1e0197ebee01483c1a23a6e3ba2e4"
+checksum = "eb102dd243519ded5f695c9d8e4dcf10756668fc35e65f6ed224d41b6f616c01"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7265,7 +7265,7 @@ checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -7340,7 +7340,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "taskproxy"
-version = "0.4.54"
+version = "0.4.55"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7435,7 +7435,7 @@ dependencies = [
 
 [[package]]
 name = "taskproxy-native"
-version = "0.4.54"
+version = "0.4.55"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
@@ -7550,7 +7550,7 @@ checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
  "unicode-ident",
 ]
 
@@ -7828,7 +7828,7 @@ checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -8055,7 +8055,7 @@ checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -8453,7 +8453,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
  "wasm-bindgen-shared",
 ]
 
@@ -8673,7 +8673,7 @@ dependencies = [
  "anyhow",
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
  "wasmtime-internal-component-util",
  "wasmtime-internal-wit-bindgen",
  "wit-parser",
@@ -8780,7 +8780,7 @@ checksum = "2418bab8d8cc2211c5d980c0ca697878e54868be8be8136f6e914eea4829dd10"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -9348,7 +9348,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
  "wasmtime-environ",
  "witx",
 ]
@@ -9361,7 +9361,7 @@ checksum = "7c4ec9cf67dedaee785f1f3369e628372c1658c10cea3d302fed48a07d856852"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
  "wiggle-generate",
 ]
 
@@ -10076,7 +10076,7 @@ checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
  "synstructure 0.14.0",
 ]
 
@@ -10164,7 +10164,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
  "zbus_names",
  "zvariant",
  "zvariant_utils",
@@ -10178,7 +10178,7 @@ checksum = "681247bdd0bae41f81cf1de7e53b4560b9d561fc9e40864ddab890b4f2cf1ba4"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
  "zbus_utils",
 ]
 
@@ -10202,7 +10202,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "serde",
- "syn 3.0.13",
+ "syn 3.0.14",
  "winnow 1.0.5",
 ]
 
@@ -10252,7 +10252,7 @@ checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
  "synstructure 0.14.0",
 ]
 
@@ -10306,7 +10306,7 @@ checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -10423,7 +10423,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.13",
+ "syn 3.0.14",
  "zvariant_utils",
 ]
 
@@ -10436,6 +10436,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "serde",
- "syn 3.0.13",
+ "syn 3.0.14",
  "winnow 1.0.5",
 ]

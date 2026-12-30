@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 
 pub(crate) mod claude_code;
 pub(crate) mod converse;
+pub(crate) mod plan_usage;
 
 const SETTINGS_FILE: &str = "ai-settings.enc";
 /// The limits of a model with none set and none suggested: a short wait and a modest amount, which fit most models.
@@ -960,6 +961,10 @@ async fn load_store(app: &AppCtx) -> Result<AiStore, String> {
     let mut store: AiStore = serde_json::from_slice(&bytes)
         .map_err(|err| format!("The AI settings could not be read: {}", err))?;
     upgrade_claude_commands(&mut store);
+    // (A list kept from before they were left out, too, without waiting for Refresh Models)
+    for provider in &mut store.providers {
+        leave_out_gemini_others(&provider.base_url, &mut provider.models);
+    }
     Ok(store)
 }
 
@@ -1271,9 +1276,19 @@ async fn refused(response: reqwest::Response, name: &str) -> String {
         .await
         .map(|(body, _)| String::from_utf8_lossy(&body).to_string())
         .unwrap_or_default();
-    let detail = serde_json::from_str::<Value>(&body)
+    refusal(status, &body, name)
+}
+
+/// A refusal in words: its status, and the message in its body.
+fn refusal(status: reqwest::StatusCode, body: &str, name: &str) -> String {
+    let detail = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|json| {
+            // (Gemini's OpenAI-compatible server answers with its error in a list)
+            let json = match json {
+                Value::Array(mut list) if !list.is_empty() => list.swap_remove(0),
+                json => json,
+            };
             // The first of these that is text, so an `error` object without a message still finds `message`.
             ["/error/message", "/error", "/message"]
                 .iter()
@@ -1289,6 +1304,48 @@ async fn refused(response: reqwest::Response, name: &str) -> String {
             .trim()
             .to_string(),
     }
+}
+
+/// Sends a chat request to an OpenAI-compatible server: its answer, or why it refused. A model that takes no system
+/// message, as some of Google's say, is asked again with it at the start of the first message.
+async fn openai_send(provider: &StoredProvider, body: &Value, timeout: Duration) -> Result<reqwest::Response, String> {
+    let url = endpoint(provider, &provider.base_url, &["chat", "completions"])?;
+    let send = |body: Value| {
+        let url = url.clone();
+        async move {
+            let mut request = client()?.post(url).json(&body).timeout(timeout);
+            if let Some(key) = provider.api_key.as_deref().filter(|key| !key.is_empty()) {
+                request = request.bearer_auth(key);
+            }
+            request.send().await.map_err(|err| unreachable(&provider.name, err))
+        }
+    };
+    let response = send(body.clone()).await?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    if status != reqwest::StatusCode::BAD_REQUEST {
+        return Err(refused(response, &provider.name).await);
+    }
+    let said = read_capped(response, REFUSAL_LIMIT).await.map(|(said, _)| String::from_utf8_lossy(&said).to_string()).unwrap_or_default();
+    if !said.contains("Developer instruction is not enabled") {
+        return Err(refusal(status, &said, &provider.name));
+    }
+    let response = send(system_in_first_message(body.clone())).await?;
+    if response.status().is_success() { Ok(response) } else { Err(refused(response, &provider.name).await) }
+}
+
+/// A chat request with its system message at the start of the user's first message instead.
+fn system_in_first_message(mut body: Value) -> Value {
+    let Some(messages) = body["messages"].as_array_mut().filter(|m| m.first().is_some_and(|m| m["role"] == "system")) else { return body };
+    let system = messages.remove(0)["content"].as_str().unwrap_or_default().to_string();
+    match messages.iter_mut().find(|m| m["role"] == "user").map(|m| &mut m["content"]) {
+        Some(Value::String(text)) => *text = format!("{system}\n\n{text}"),
+        Some(Value::Array(parts)) => parts.insert(0, serde_json::json!({ "type": "text", "text": system })),
+        _ => messages.insert(0, serde_json::json!({ "role": "user", "content": system })),
+    }
+    body
 }
 
 /// Why a server couldn't be reached or read, without its address, which can hold a key such as `?key=`.
@@ -1338,7 +1395,9 @@ async fn list_models(provider: &StoredProvider) -> Result<Vec<AiModel>, String> 
                 return Err(refused(response, &provider.name).await);
             }
             let json = read_json(response, &provider.name).await?;
-            Ok(models_from(&json, "id", None))
+            let mut models = models_from(&json, "id", None);
+            leave_out_gemini_others(&provider.base_url, &mut models);
+            Ok(models)
         }
         ProviderKind::Anthropic => {
             let key = anthropic_key(provider)?;
@@ -1387,6 +1446,23 @@ const MODEL_PAGES: usize = 20;
 /// The kinds of model a server such as Together lists that write text. Others, such as images or embeddings, are left
 /// out. A server that doesn't say a model's kind lists only models for chat.
 const TEXT_MODEL_TYPES: [&str; 3] = ["chat", "language", "code"];
+
+const GEMINI_HOST: &str = "generativelanguage.googleapis.com";
+
+/// Whether a model Google lists answers in a chat. Its list has every kind and doesn't say which each is, only its
+/// name: those for pictures, video, sound, music and embeddings, and agents such as Antigravity, which only Google's
+/// other APIs run, are left out (2026-12-30: Antigravity's came first, so Test asked it and failed).
+fn gemini_chats(id: &str) -> bool {
+    const OTHERS: [&str; 17] = ["antigravity", "aqa", "audio", "banana", "decision", "embedding", "genie", "image", "imagen", "live", "lyria", "omni", "research", "robotics", "transcribe", "tts", "veo"];
+    !id.contains("computer-use") && !id.split('-').any(|word| OTHERS.contains(&word))
+}
+
+/// Leaves the models that don't chat out of a list, when it's Google's.
+fn leave_out_gemini_others(base_url: &str, models: &mut Vec<AiModel>) {
+    if host_of(base_url).as_deref() == Some(GEMINI_HOST) {
+        models.retain(|model| gemini_chats(&model.id));
+    }
+}
 
 /// The models in a list: OpenAI's `{data: [...]}`, or a bare array as Together answers. Gemini's ids can start with
 /// `models/`, which is not part of the id sent back.
@@ -1916,24 +1992,7 @@ async fn complete(
                     { "role": "user", "content": user },
                 ],
             });
-            let mut request = client()?
-                .post(endpoint(
-                    provider,
-                    &provider.base_url,
-                    &["chat", "completions"],
-                )?)
-                .json(&body)
-                .timeout(timeout);
-            if let Some(key) = provider.api_key.as_deref().filter(|key| !key.is_empty()) {
-                request = request.bearer_auth(key);
-            }
-            let response = request
-                .send()
-                .await
-                .map_err(|err| unreachable(&provider.name, err))?;
-            if !response.status().is_success() {
-                return Err(refused(response, &provider.name).await);
-            }
+            let response = openai_send(provider, &body, timeout).await?;
             let json = read_json(response, &provider.name).await?;
             provider.ran.set(model_named(&json));
             openai_reply(&json, &provider.name)?
@@ -4956,6 +5015,60 @@ mod tests {
         assert!(error.contains("took too long") && error.contains("gcloud auth login"), "{error}");
         let pid = played.calls_of("pwsh").into_iter().rfind(|call| call.args != ["-v"]).unwrap().pid;
         tokio::time::timeout(Duration::from_secs(60), played.ended(pid)).await.expect("gcloud was left running");
+    }
+
+    #[test]
+    fn only_googles_models_that_chat_are_listed() {
+        for id in ["gemini-3.8-flash", "gemini-4-neon", "gemini-helium", "gemma-4-31b-it"] {
+            assert!(gemini_chats(id), "{id}");
+        }
+        for id in ["antigravity-preview-05-2026", "gemini-3.8-flash-tts", "gemini-3.1-flash-lite-image", "gemini-nano-banana-3", "gemini-embedding-001", "gemini-4-live-translate", "deep-research-preview-04-2026", "lyria-4", "gemini-2.5-computer-use-preview-10-2025"] {
+            assert!(!gemini_chats(id), "{id}");
+        }
+    }
+
+    /// A list saved with Google's other models in it is read without them, before its models are refreshed; another
+    /// server's models keep whatever names they have.
+    #[tokio::test]
+    async fn a_saved_gemini_list_is_read_without_the_models_that_dont_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        let saved = |id: &str, base: &str| {
+            let models = ["gemini-4-live", "gemini-4-neon"].map(|id| AiModel { id: id.into(), name: String::new() }).to_vec();
+            StoredProvider { id: id.into(), models, ..provider(ProviderKind::OpenAi, base) }
+        };
+        let store = AiStore { providers: vec![saved("g", "https://generativelanguage.googleapis.com/v1beta/openai"), saved("o", "https://example.com/v1")] };
+        save_store(&app, &store).await.unwrap();
+        let read: Vec<Vec<String>> = load_store(&app).await.unwrap().providers.into_iter().map(|p| p.models.into_iter().map(|m| m.id).collect()).collect();
+        assert_eq!(read, [vec!["gemini-4-neon"], vec!["gemini-4-live", "gemini-4-neon"]]);
+    }
+
+    /// Google's error, in a list, is said by its message, and only that refusal is asked again.
+    #[tokio::test]
+    async fn an_error_in_a_list_is_said_by_its_message() {
+        let (address, sent) = serve_once(400, r#"[{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT"}}]"#).await;
+        let err = complete(&provider(ProviderKind::OpenAi, &address), "gemini-4-neon", "System", "Hi", None, Duration::from_secs(30)).await.unwrap_err();
+        assert!(err.ends_with("API key not valid."), "{err}");
+        sent.await.unwrap();
+    }
+
+    /// A model that takes no system message is asked again with it in the first message, in a draft and in a chat.
+    #[tokio::test]
+    async fn a_model_without_system_messages_gets_them_in_the_first_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            answer(&listener, 400, r#"[{"error":{"message":"Developer instruction is not enabled for models/gemma"}}]"#).await;
+            answer(&listener, 200, r#"{"model":"gemma","choices":[{"message":{"content":"Hello."},"finish_reason":"stop"}]}"#).await
+        });
+        let reply = complete(&provider(ProviderKind::OpenAi, &base), "gemma", "Be brief.", "Hi", None, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(reply, "Hello.");
+        let sent = served.await.unwrap();
+        let body: Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["messages"], serde_json::json!([{ "role": "user", "content": "Be brief.\n\nHi" }]));
+        // A chat's messages are lists of parts
+        let chat = serde_json::json!({ "messages": [{ "role": "system", "content": "S" }, { "role": "user", "content": [{ "type": "text", "text": "Hi" }] }] });
+        assert_eq!(system_in_first_message(chat)["messages"], serde_json::json!([{ "role": "user", "content": [{ "type": "text", "text": "S" }, { "type": "text", "text": "Hi" }] }]));
     }
 
     #[test]

@@ -228,6 +228,14 @@ pub(super) async fn versions(provider: &StoredProvider) -> Result<Vec<(String, S
     Ok(models)
 }
 
+/// How much of the plan it's signed in with is used, as it says itself: no model is asked. (Without what it makes of the
+/// account's habits, which took it 6 seconds.)
+pub(super) async fn usage(provider: &StoredProvider) -> Result<Value, String> {
+    let model = provider.models.first().map(|m| m.id.clone()).unwrap_or_default();
+    let (mut session, _) = Session::start(provider, &model, None, None, Duration::from_secs(30)).await?;
+    session.ask(json!({ "subtype": "get_usage", "skip_behaviors": true })).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

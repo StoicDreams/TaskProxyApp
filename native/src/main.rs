@@ -18,6 +18,7 @@ mod ai_guide;
 mod ai_instructions;
 mod ai_presets;
 mod ai_settings;
+mod ai_usage;
 mod kept_tab;
 mod layout;
 mod keys;

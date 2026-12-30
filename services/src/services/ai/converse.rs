@@ -153,12 +153,7 @@ pub(super) async fn converse(
             Ok(turn)
         }
         ProviderKind::OpenAi => {
-            let url = endpoint(provider, &provider.base_url, &["chat", "completions"])?;
-            let mut request = client()?.post(url).json(&openai_body(model, system, messages, tools)).timeout(timeout);
-            if let Some(key) = provider.api_key.as_deref().filter(|key| !key.is_empty()) {
-                request = request.bearer_auth(key);
-            }
-            let response = request.send().await.map_err(|err| unreachable(&provider.name, err))?;
+            let response = openai_send(provider, &openai_body(model, system, messages, tools), timeout).await?;
             openai_stream(response, &provider.name, on_text).await
         }
         ProviderKind::Anthropic => {

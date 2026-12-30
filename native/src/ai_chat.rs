@@ -26,6 +26,10 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 pub const TAB: &str = "AI";
 /// The Guide's tab, always first.
 pub const GUIDE: &str = "Guide";
+/// Every plan's usage, beside the Guide.
+pub const USAGE: &str = "Usage";
+/// The tabs that always stay: the Guide and Usage.
+const FIXED: usize = 2;
 /// What makes a chat.
 pub const NEW_CHAT: &str = "New Chat";
 /// A chat's message field.
@@ -62,6 +66,10 @@ enum Incoming {
     Changed(String, u64, Result<Value, String>),
     /// A chat (its id and name) was deleted, or why it wasn't.
     Deleted(String, String, Result<Value, String>),
+    /// How much of the plan a chat's model (its provider and model) runs on is used (`ai_plan_usage`).
+    Plan((String, String), Result<Value, String>),
+    /// Every plan's usage (`ai_plan_usages`).
+    Usages(Result<Value, String>),
     /// Any other of a chat's commands answered: the chat, and why it failed if it did.
     Done(String, Result<Value, String>),
 }
@@ -164,8 +172,9 @@ pub struct ChatsPanel {
     inbox: Arc<Mutex<Vec<Incoming>>>,
     listener: u64,
     open: Vec<OpenChat>,
-    /// The tab shown: 0 the Guide, then each open chat.
+    /// The tab shown: 0 the Guide (or Usage, when `on_usage`), then each open chat.
     at: usize,
+    on_usage: bool,
     restored: bool,
     single: bool,
     /// A chat was just opened: where only one side fits, the chats' comes forward.
@@ -184,7 +193,24 @@ pub struct ChatsPanel {
     listed_for: Option<String>,
     /// The version of the running list shown, so an older one heard later is left.
     version: u64,
+    plan: Plan,
+    usage: crate::ai_usage::Usage,
 }
+
+/// The plan usage shown by the chat's Send or Stop.
+#[derive(Default)]
+struct Plan {
+    /// The chat's model it's of, and whether it was answering when last asked.
+    of: (String, String),
+    answering: bool,
+    asked: Option<std::time::Instant>,
+    /// `ai_plan_usage`'s latest answer: null for a model that runs on no plan.
+    usage: Value,
+}
+
+/// How long the plan's usage shown stands while the chat answers, and while it doesn't.
+const PLAN_ANSWERING: std::time::Duration = std::time::Duration::from_secs(60);
+const PLAN_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl Drop for ChatsPanel {
     fn drop(&mut self) {
@@ -210,7 +236,7 @@ impl ChatsPanel {
                 wake();
             })
         };
-        ChatsPanel { app, wake, inbox, listener, open: Vec::new(), at: 0, restored: false, single: false, bring_chats: false, all: true, running: Vec::new(), models: None, new_chat: None, renaming: None, deleting: None, note: None, listed: Vec::new(), listed_for: None, version: 0 }
+        ChatsPanel { app, wake, inbox, listener, open: Vec::new(), at: 0, restored: false, single: false, bring_chats: false, all: true, running: Vec::new(), models: None, new_chat: None, renaming: None, deleting: None, note: None, listed: Vec::new(), listed_for: None, version: 0, plan: Plan::default(), on_usage: false, usage: crate::ai_usage::Usage::default() }
     }
 
     /// Runs a command in the background, its answer handed to `then` for the inbox.
@@ -241,7 +267,7 @@ impl ChatsPanel {
 
     fn keep_tabs(&self) {
         let open: Vec<Value> = self.open.iter().map(|c| json!({ "id": c.id, "project": c.project, "name": c.name })).collect();
-        self.keep(TABS_KEY, json!({ "open": open, "at": self.at }));
+        self.keep(TABS_KEY, json!({ "open": open, "at": self.at, "usage": self.on_usage }));
     }
 
     /// Where the person left off: the chats open, the one shown, and the models and running chats read.
@@ -254,6 +280,7 @@ impl ChatsPanel {
             }
         }
         self.at = kept["at"].as_u64().map(|a| a as usize).filter(|a| *a <= self.open.len()).unwrap_or(0);
+        self.on_usage = self.at == 0 && kept["usage"] == true;
         self.single = taskproxy::shell_view::app_value(&self.app, SINGLE_KEY) == json!(true);
         self.all = taskproxy::shell_view::app_value(&self.app, ALL_KEY) != json!(false);
         self.call("ai_settings", json!({}), |r| Incoming::Models(r.map(|v| crate::ai::models_of(&v)).unwrap_or_default()));
@@ -406,6 +433,15 @@ impl ChatsPanel {
                         Err(err) => self.note = Some(format!("{name} couldn't be deleted: {err}")),
                     }
                 }
+                Incoming::Usages(result) => self.usage.take(result),
+                // (One that can't be told leaves what was last said)
+                Incoming::Plan(of, result) => {
+                    if self.plan.of == of
+                        && let Ok(usage) = result
+                    {
+                        self.plan.usage = usage;
+                    }
+                }
                 Incoming::Done(id, result) => {
                     list_again = true;
                     if let Some(chat) = self.open.iter_mut().find(|c| c.id == id) {
@@ -445,6 +481,7 @@ impl ChatsPanel {
             self.all = true;
             self.keep(ALL_KEY, json!(true));
         }
+        self.on_usage = false;
         match self.open.iter().position(|c| c.id == id) {
             Some(at) => self.at = at + 1,
             None => {
@@ -542,19 +579,19 @@ impl ChatsPanel {
         // The chats whose tabs show, as places in `open`
         let open_project = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
         let visible: Vec<usize> = (0..self.open.len()).filter(|i| self.shows(&self.open[*i].project)).collect();
-        let mut names: Vec<String> = vec![GUIDE.to_string()];
+        let mut names: Vec<String> = vec![GUIDE.to_string(), USAGE.to_string()];
         for i in &visible {
             let chat = &self.open[*i];
             names.push(if same_path(&chat.project, &open_project) { chat.name.clone() } else { format!("{} ({})", chat.name, project_name(&chat.project)) });
         }
         let shown: Vec<&str> = names.iter().map(String::as_str).collect();
         // (The chat shown hidden by the filter: the Guide, until it shows again)
-        let mut at = self.at.checked_sub(1).and_then(|i| visible.iter().position(|v| *v == i)).map_or(0, |p| p + 1);
+        let mut at = self.at.checked_sub(1).and_then(|i| visible.iter().position(|v| *v == i)).map_or(usize::from(self.at == 0 && self.on_usage), |p| p + FIXED);
         let was = at;
-        let bar = ui.tab_bar("ai-tabs", &mut at, &shown, TabBarOptions { closable: true, reorderable: true, pinned: 1, ..Default::default() });
-        let of = |n: usize| n.checked_sub(1).and_then(|p| visible.get(p).copied());
+        let bar = ui.tab_bar("ai-tabs", &mut at, &shown, TabBarOptions { closable: true, reorderable: true, pinned: FIXED, ..Default::default() });
+        let of = |n: usize| n.checked_sub(FIXED).and_then(|p| visible.get(p).copied());
         let mut close = bar.closed.and_then(of);
-        for (n, response) in bar.tabs.iter().enumerate().skip(1) {
+        for (n, response) in bar.tabs.iter().enumerate().skip(FIXED) {
             let Some(i) = of(n) else { continue };
             ui.context_menu(response, |ui| {
                 if ui.menu_item("Rename").clicked() {
@@ -568,7 +605,7 @@ impl ChatsPanel {
                 }
             });
         }
-        // Moved among the tabs shown: to the place of the one it went to (the Guide stays first)
+        // Moved among the tabs shown: to the place of the one it went to (the Guide and Usage stay first)
         if let Some((from, to)) = bar.moved
             && let (Some(from), Some(to)) = (of(from), of(to))
         {
@@ -578,6 +615,7 @@ impl ChatsPanel {
             self.keep_tabs();
         } else if bar.changed && at != was {
             self.at = of(at).map_or(0, |i| i + 1);
+            self.on_usage = at == 1;
             self.keep_tabs();
         }
         if let Some(c) = close {
@@ -586,6 +624,11 @@ impl ChatsPanel {
         let showing = self.at.checked_sub(1).filter(|i| visible.contains(i) && *i < self.open.len());
         match showing {
             Some(index) => self.chat_ui(ui, index),
+            None if self.at == 0 && self.on_usage => {
+                if self.usage.ui(ui) {
+                    self.call("ai_plan_usages", json!({}), Incoming::Usages);
+                }
+            }
             None => {
                 if let Some(guide) = guide.take() {
                     guide(ui);
@@ -856,6 +899,29 @@ impl ChatsPanel {
         }
     }
 
+    /// Asks how much of the plan the chat's model runs on is used: when another chat's model shows, when a reply ends,
+    /// and now and then while it shows.
+    fn ask_plan(&mut self, ui: &mut Ui, of: &(String, String), answering: bool) {
+        let every = if answering { PLAN_ANSWERING } else { PLAN_IDLE };
+        if self.plan.of != *of {
+            self.plan = Plan { of: of.clone(), ..Plan::default() };
+        }
+        let ended = self.plan.answering && !answering;
+        self.plan.answering = answering;
+        if of.0.is_empty() {
+            return;
+        }
+        let left = self.plan.asked.map(|at| every.saturating_sub(at.elapsed())).unwrap_or_default();
+        if !ended && !left.is_zero() {
+            ui.ctx().request_repaint_after(left.as_secs_f64());
+            return;
+        }
+        self.plan.asked = Some(std::time::Instant::now());
+        ui.ctx().request_repaint_after(every.as_secs_f64());
+        let then = of.clone();
+        self.call("ai_plan_usage", json!({ "provider": of.0, "model": of.1 }), move |r| Incoming::Plan(then, r));
+    }
+
     /// The message being written, what's given with it, the model, and Send (Stop while it answers), in a chat drawn
     /// `room` tall: the message's box never takes over half of it, so Send stays in view.
     fn input_ui(&mut self, ui: &mut Ui, index: usize, answering: bool, models: &[AiModel], room: f32) {
@@ -886,6 +952,9 @@ impl ChatsPanel {
         let field = ui.push_id(("ai-chat-field", chat.id.as_str()), |ui| crate::widgets::message_box(ui, &mut chat.message, None, MESSAGE_HINT, options, ""));
         ui.access(&field, Role::MultilineTextInput, MESSAGE_HINT);
         let model_now = (found["chat"]["model"]["provider"].as_str().unwrap_or_default().to_string(), found["chat"]["model"]["model"].as_str().unwrap_or_default().to_string());
+        self.ask_plan(ui, &model_now, answering);
+        let limits = crate::ai_usage::limits(&self.plan.usage);
+        let chat = &mut self.open[index];
         let mut model_at = models.iter().position(|m| m.provider == model_now.0 && m.model == model_now.1).unwrap_or(usize::MAX);
         let ready = (!chat.message.trim().is_empty() || !chat.attached.is_empty()) && !chat.sending;
         let action = if answering { Action::icon("Stop", "stop", "danger") } else { Action::icon("Send", "send", "success").enabled(ready) };
@@ -893,22 +962,40 @@ impl ChatsPanel {
         let mut model_changed = false;
         let mut mode = usize::from(found["chat"]["auto"] == true);
         let mut mode_changed = false;
-        let (_, pressed) = crate::widgets::action_row(
-            ui,
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    add_files = crate::widgets::icon_button(ui, "paperclip", "Add Files", "secondary").clicked();
-                    let mut labels: Vec<&str> = models.iter().map(|m| m.label.as_str()).collect();
-                    if model_at == usize::MAX {
-                        labels.push("A model no longer set up");
-                        model_at = labels.len() - 1;
+        let mut choices = |ui: &mut Ui| {
+            ui.horizontal_wrapped(|ui| {
+                add_files = crate::widgets::icon_button(ui, "paperclip", "Add Files", "secondary").clicked();
+                let mut labels: Vec<&str> = models.iter().map(|m| m.label.as_str()).collect();
+                if model_at == usize::MAX {
+                    labels.push("A model no longer set up");
+                    model_at = labels.len() - 1;
+                }
+                model_changed = ui.combo("Model", &mut model_at, &labels).changed();
+                mode_changed = ui.combo("Permissions", &mut mode, &MODES).changed();
+            });
+        };
+        // (With a plan's usage, that's what's beside Send or Stop)
+        let (_, pressed) = if limits.is_empty() {
+            crate::widgets::action_row(ui, choices, &[action])
+        } else {
+            choices(ui);
+            ui.add_space(crate::layout::ROW_GAP);
+            let plan = self.plan.usage["plan"].as_str().unwrap_or_default();
+            // (In brief where they'd put Send on a row of its own)
+            let t = ui.theme().clone();
+            let need: f32 = limits.iter().map(|l| ui.layout_text(&l.short, t.small_text_size, None).size.x + t.item_spacing.x).sum();
+            let brief = need + action.width(ui) > ui.available_width();
+            crate::widgets::action_row(
+                ui,
+                |ui| {
+                    for limit in &limits {
+                        let label = ui.small(if brief { &limit.brief } else { &limit.short });
+                        ui.tooltip(&label, &format!("{plan} plan. {}", limit.full));
                     }
-                    model_changed = ui.combo("Model", &mut model_at, &labels).changed();
-                    mode_changed = ui.combo("Permissions", &mut mode, &MODES).changed();
-                });
-            },
-            &[action],
-        );
+                },
+                &[action],
+            )
+        };
         // (The choices show what's kept: one on its way is said, and shows once it's kept)
         if let Some(to) = chat.changing_to("auto") {
             ui.weak(&format!("Switching to {}…", MODES[usize::from(*to == true)]));
@@ -1102,6 +1189,71 @@ mod tests {
         }));
         h.set_size(vec2(1300.0, 900.0)).steps(2);
         (panel, h)
+    }
+
+    /// How much of its model's plan is used shows beside the chat's Send, when a limit starts again said once it's
+    /// nearly used, and is asked for again once a reply ends. A model that runs on no plan shows none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_shows_how_much_of_its_models_plan_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shop");
+        let used = Arc::new(std::sync::atomic::AtomicU32::new(16));
+        let now_used = used.clone();
+        let app = played(dir.path(), &root, move |mut call| {
+            if !call.arg_after("-Command").is_some_and(|c| c.contains("app-server")) {
+                call.read_input();
+                call.print("Done.");
+                // (The reply used some of the plan)
+                now_used.store(85, std::sync::atomic::Ordering::SeqCst);
+                return 0;
+            }
+            while let Some(line) = call.read_line() {
+                if line.contains("rateLimits/read") {
+                    let week = now_used.load(std::sync::atomic::Ordering::SeqCst);
+                    let limits = json!({ "planType": "plus", "primary": { "usedPercent": 4, "windowDurationMins": 300, "resetsAt": 1798681190 }, "secondary": { "usedPercent": week, "windowDurationMins": 10080, "resetsAt": 1799249292 } });
+                    call.print(&format!("{}\n", json!({ "id": 2, "result": { "rateLimits": limits } })));
+                }
+            }
+            0
+        })
+        .await;
+        let project = root.to_string_lossy().replace('\\', "/");
+        let save = |command: &str| json!({ "settings": { "providers": [{ "name": "Played", "kind": "command", "command": command, "models": [{ "id": "opus", "name": "" }] }] } });
+        let settings = taskproxy::commands::from_window(&app, "taskproxy", "ai_save_settings", Args::new(save("codex exec -m {model} -")).unwrap()).await.unwrap();
+        let provider = settings["providers"][0]["id"].clone();
+        let (panel, mut h) = panel_harness(&app);
+        let made = taskproxy::commands::from_window(&app, "taskproxy", "ai_chat_new", Args::new(json!({ "name": "Cart", "model": { "provider": provider, "model": "opus" }, "project": project, "attachments": [], "auto": false })).unwrap()).await.unwrap();
+        panel.borrow_mut().show_chat(made["id"].as_str().unwrap(), &project, "Cart");
+        // Usage, always beside the Guide, shows the same plan, and stays the tab shown in a new panel
+        assert!(h.query(Role::Button, "Close Usage").is_none());
+        h.click(Role::Tab, USAGE).step();
+        until(&mut h, "every plan", &|h| h.query(Role::ProgressIndicator, "Week").is_some_and(|b| b.value.as_deref() == Some("16%")));
+        assert!(h.tree().dump().contains("ChatGPT Plus"));
+        let (_, mut again) = panel_harness(&app);
+        until(&mut again, "kept on Usage", &|h| h.query(Role::Tab, "Cart").is_some() && h.query(Role::ProgressIndicator, "Week").is_some());
+        drop(again);
+        h.click(Role::Tab, "Cart").step();
+        until(&mut h, "the plan", &|h| h.query(Role::Label, "Week: 16% used").is_some());
+        let (limit, send) = (h.get(Role::Label, "5 hours: 4% used").rect, h.get(Role::Button, "Send").rect);
+        assert!(limit.max.x <= send.min.x && limit.min.y < send.max.y && limit.max.y > send.min.y, "at the left of Send: {limit:?} {send:?}");
+        h.focus(Role::MultilineTextInput, MESSAGE_HINT);
+        h.type_text("Go");
+        h.step();
+        // (Its last answer stands for a few seconds: a new one is asked for after them)
+        panel.borrow_mut().plan.asked = None;
+        h.click(Role::Button, "Send").step();
+        until(&mut h, "the reply", &|h| h.query(Role::Paragraph, "Done.").is_some());
+        let started = std::time::Instant::now();
+        while !h.tree().dump().contains("Week: 85% used, resets ") {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", h.tree().dump());
+            panel.borrow_mut().plan.asked = None;
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // Too narrow for when it starts again: said in brief, still beside Send
+        h.set_size(vec2(400.0, 900.0)).steps(3);
+        let (limit, send) = (h.get(Role::Label, "Week: 85% used").rect, h.get(Role::Button, "Send").rect);
+        assert!(limit.max.x <= send.min.x && limit.min.y < send.max.y && limit.max.y > send.min.y, "{limit:?} {send:?}");
     }
 
     /// New Chat makes a chat in the open project as a tab beside the Guide; a message sent there is answered, with the
