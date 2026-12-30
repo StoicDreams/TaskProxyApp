@@ -18,7 +18,7 @@ use crate::services::secrets::{self, redact_app_data, redact_project_data};
 use crate::services::shared_data::DataPatch;
 use crate::services::{
     across_repos, across_search, beside, ai, ai_chat, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
-    git_controller, git_maintenance, highlight, languages, theme_packages, log_reports, logs, lsp, parts, servers, setup_checks, setup_detect, setup_script, setup_suggest, ai_guide, project_services, triggers, dependencies, runbooks, doc_staleness, team_notify, agents, myfi, ollama, page_export, page_format, page_import, page_requests, databases,
+    git_controller, git_history, git_maintenance, highlight, languages, theme_packages, log_reports, logs, lsp, parts, servers, setup_checks, setup_detect, setup_script, setup_suggest, ai_guide, project_services, triggers, dependencies, runbooks, doc_staleness, team_notify, agents, myfi, ollama, page_export, page_format, page_import, page_requests, databases,
     page_scripts, performance, project_icons, projects, runs, script_controller, shared_data, test_runner,
     task_manager, tasks, terminal_controller, updates, whole_files,
 };
@@ -485,6 +485,9 @@ commands! {
     // Search across the chosen projects' files, and a replacement's preview (secret values masked before searching)
     View repos_search => across_search::repos_search(app.clone(), a.get("projects")?, a.get("find")?).await;
     View repos_replace_preview => across_search::repos_replace_preview(app.clone(), a.get("projects")?, a.get("find")?, a.get("with")?).await;
+    View git_history => git_history::git_history(app.clone(), a.get("repo")?, a.get::<Option<String>>("find")?.unwrap_or_default(), a.get("take")?).await;
+    View git_commit_changes => git_history::git_commit_changes(app.clone(), a.get("repo")?, a.get("commit")?, a.get("base")?).await;
+    View git_commit_file => git_history::git_commit_file(app.clone(), a.get("repo")?, a.get("commit")?, a.get("base")?, a.get("file")?, a.get("from")?).await;
     View get_git_repos => git_controller::get_git_repos(app.state()).await;
     View get_git_branches => git_controller::get_git_branches(a.get("repo")?, app.state()).await;
     View get_git_remote_status => git_controller::get_git_remote_status(a.get("repo")?, app.state()).await;

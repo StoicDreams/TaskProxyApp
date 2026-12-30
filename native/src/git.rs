@@ -22,6 +22,8 @@ mod maintenance;
 mod tickets;
 #[path = "git_secrets.rs"]
 pub mod secrets;
+#[path = "git_history.rs"]
+pub mod history;
 #[path = "git_release.rs"]
 pub mod release;
 
@@ -58,6 +60,7 @@ pub struct Stats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Commit,
+    History,
     Review,
     Secrets,
     Branches,
@@ -73,6 +76,7 @@ impl Tab {
     fn id(self) -> &'static str {
         match self {
             Tab::Commit => "tab-commit",
+            Tab::History => "tab-history",
             Tab::Review => "tab-review",
             Tab::Secrets => "tab-secrets",
             Tab::Branches => "tab-branches",
@@ -87,6 +91,7 @@ impl Tab {
     fn of(id: &str) -> Option<Tab> {
         [
             Tab::Commit,
+            Tab::History,
             Tab::Review,
             Tab::Secrets,
             Tab::Branches,
@@ -233,6 +238,8 @@ pub struct Git {
     maintenance: maintenance::Maintenance,
     /// The Secrets tab: what the next commit would take that looks like a secret, and the branch's history.
     pub secrets: secrets::Secrets,
+    /// The History tab: incoming commits and the branch's, and what each changed.
+    pub history: history::History,
     /// The Release tab: a release's notes drafted from its commits.
     pub release: release::Release,
     /// The tickets chosen for the next commit.
@@ -602,13 +609,13 @@ pub fn sync_status(remote: &Value) -> (String, Variant) {
     );
     match (ahead, behind) {
         (0, 0) => (String::from("Up to date with remote"), Variant::Success),
-        (a, 0) => (format!("{a} Commits Ahead (Pending Push)"), Variant::Info),
+        (a, 0) => (ahead_text(a), Variant::Info),
         (0, b) => (
-            format!("{b} Commits Behind (Pending Pull)"),
+            behind_text(b),
             Variant::Warning,
         ),
         (a, b) => (
-            format!("{a} Commits Ahead (Pending Push), {b} Commits Behind (Pending Pull)"),
+            format!("{}, {}", ahead_text(a), behind_text(b)),
             Variant::Warning,
         ),
     }
@@ -647,6 +654,7 @@ impl Git {
             repo: None,
             maintenance: maintenance::Maintenance::default(),
             secrets: secrets::Secrets::default(),
+            history: history::History::default(),
             release: release::Release::default(),
             tickets: tickets::Tickets::default(),
             repo_status: Value::Null,
@@ -865,6 +873,7 @@ impl Git {
         self.diff = None;
         self.previewed = None;
         self.sides = None;
+        self.history.repo_chosen();
         self.load_changes(BTreeSet::new());
         self.tabs_repo_chosen();
     }
@@ -920,7 +929,15 @@ impl Git {
             move |result| Incoming::Stats { repo: r, load, result },
         );
         self.load_remote();
-        // At most once a minute, the remote is fetched quietly, and its state read again after
+        self.fetch_quietly();
+        self.call("reload_project_files", json!({}), |_| Incoming::Wake);
+    }
+
+    /// Fetches the remote, at most once a minute, and reads its state again after.
+    pub(super) fn fetch_quietly(&mut self) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
         let due = self
             .last_fetch
             .get(&repo)
@@ -932,13 +949,14 @@ impl Git {
                 reload: Reload::Remote,
             });
         }
-        self.call("reload_project_files", json!({}), |_| Incoming::Wake);
     }
 
     fn load_remote(&mut self) {
         let Some(repo) = self.repo.clone() else {
             return;
         };
+        // (What says the remote or the branch moved says the history did)
+        self.history.stale = true;
         let r = repo.clone();
         self.remote_load += 1;
         let load = self.remote_load;
@@ -1655,6 +1673,20 @@ impl Git {
             self.commit_ui(ui);
             return;
         }
+        if self.tab == Tab::History {
+            let Some(repo) = self.repo.clone() else {
+                ui.weak(if self.repos.is_none() { "Reading…" } else { "This project has no git repository." });
+                return;
+            };
+            let remote = self.remote.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or(Value::Null);
+            let (app, wake) = (self.app.clone(), self.wake.clone());
+            match self.history.ui(ui, &app, &wake, &repo, &remote, &mut self.sites) {
+                Some(history::Link::Web(url)) => self.open_link(&url),
+                Some(history::Link::File(file)) => self.open_in_files(&file),
+                None => {}
+            }
+            return;
+        }
         // The other tabs keep Web UI's padding from the page's right edge, so their last button isn't against it
         let start = ui.cursor();
         let edge = ui.max_rect().max;
@@ -1739,6 +1771,10 @@ impl Git {
     fn tab_name(&self, tab: Tab) -> String {
         match tab {
             Tab::Commit => String::from("Commit"),
+            Tab::History => match self.remote.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r["behind"].as_u64()) {
+                None | Some(0) => String::from("History"),
+                Some(n) => format!("History ({n} incoming)"),
+            },
             Tab::Review => String::from("Review"),
             Tab::Branches => String::from("Branches"),
             Tab::Ignore => String::from("Ignore"),
@@ -1945,10 +1981,10 @@ impl Git {
                             b.push(String::from("Up to date with remote"));
                         }
                         if ahead > 0 {
-                            b.push(format!("{ahead} Commits Ahead (Pending Push)"));
+                            b.push(ahead_text(ahead));
                         }
                         if behind > 0 {
-                            b.push(format!("{behind} Commits Behind (Pending Pull)"));
+                            b.push(behind_text(behind));
                         }
                         b
                     };
@@ -1968,10 +2004,10 @@ impl Git {
                             crate::widgets::badge(ui, "Up to date with remote", "success");
                         }
                         if ahead > 0 {
-                            crate::widgets::badge(ui, &format!("{ahead} Commits Ahead (Pending Push)"), "info");
+                            crate::widgets::badge(ui, &ahead_text(ahead), "info");
                         }
                         if behind > 0 {
-                            crate::widgets::badge(ui, &format!("{behind} Commits Behind (Pending Pull)"), "warning");
+                            crate::widgets::badge(ui, &behind_text(behind), "warning");
                         }
                     }
                 }
@@ -2315,13 +2351,6 @@ impl Git {
                         }
                     }
                     let file = Rect::from_min_max(vec2(rect.min.x + include_w + 4.0, rect.min.y), vec2(rect.max.x - revert_w - 4.0, rect.max.y));
-                    let kind_theme = match change.kind {
-                        ChangeKind::Add => "success",
-                        ChangeKind::Delete => "danger",
-                        ChangeKind::Conflict => "warning",
-                        ChangeKind::Modify => "info",
-                    };
-                    let (badge_bg, badge_ink) = crate::widgets::filled(ui, kind_theme).unwrap_or((ui.theme().accent, Color::WHITE));
                     let fid = ui.make_id(("file", &change.path));
                     let fr = ui.interact(file, fid, fabric_ui::Sense::CLICK);
                     let is_selected = selected.as_deref() == Some(change.path.as_str());
@@ -2333,37 +2362,7 @@ impl Git {
                         ui.paint_rect(file, t.field_bg_hovered, t.radius);
                     }
                     let size = stats.as_ref().and_then(|s| s.get(&change.path)).map(|s| git_model::size_text(s.size, s.saved_size)).unwrap_or_default();
-                    let (text_size, small) = (t.text_size, t.small_text_size);
-                    let mut x = file.min.x + 6.0;
-                    let end = file.max.x - 6.0;
-                    let mut text_ui = ui.child_ui_clipped(file, Direction::Vertical);
-                    // The change in its badge
-                    let (g, _) = text_ui.layout_text_fitted(change.kind.label(), small, (end - x).max(0.0));
-                    let badge = Rect::from_min_size(vec2(x, file.center().y - g.size.y / 2.0 - 1.0), vec2(g.size.x + 8.0, g.size.y + 2.0));
-                    text_ui.paint_rect(badge, badge_bg, t.radius);
-                    text_ui.paint_galley(badge.min + vec2(4.0, 1.0), &g, badge_ink);
-                    x = badge.max.x + 8.0;
-                    // The name, its folder and its size, each ended with "…" where the row has no more room (the size
-                    // kept whole while there's room for it after the name)
-                    let size_w = if size.is_empty() { 0.0 } else { text_ui.layout_text(&size, small, None).size.x + 8.0 };
-                    let parts = [(change.name.clone(), text_size, true), (change.folder.clone(), small, false), (size, small, false)];
-                    for (i, (text, size, bold)) in parts.iter().enumerate() {
-                        if text.is_empty() || x >= end - 4.0 {
-                            continue;
-                        }
-                        // (The name and folder leave the size its room)
-                        let keep = if i < 2 { size_w } else { 0.0 };
-                        let room = (end - x - keep).max(40.0).min(end - x);
-                        let (g, _) = text_ui.layout_text_fitted(text, *size, room);
-                        let at = vec2(x, file.center().y - g.size.y / 2.0);
-                        let ink = if *bold { t.strong_text } else { t.weak_text };
-                        text_ui.paint_galley(at, &g, ink);
-                        if *bold {
-                            text_ui.paint_galley(at + vec2(0.6, 0.0), &g, ink);
-                        }
-                        x += g.size.x + 8.0;
-                    }
-                    drop(text_ui);
+                    changed_file_ui(ui, file, change, &size);
                     let label = format!("{} {} {}", change.kind.label(), change.name, change.folder);
                     ui.access(&fr, fabric_ui::Role::ToggleButton, label.trim()).selected = Some(is_selected);
                     ui.tooltip(&fr, &change.path);
@@ -2783,6 +2782,62 @@ fn gap(ui: &mut Ui) {
     ui.add_space((PAD - spacing).max(0.0));
 }
 
+fn commits(n: u64) -> String {
+    format!("{n} Commit{}", if n == 1 { "" } else { "s" })
+}
+
+/// The Sync Status of a branch with `n` commits to push.
+fn ahead_text(n: u64) -> String {
+    format!("{} Ahead (Pending Push)", commits(n))
+}
+
+/// The Sync Status of a branch with `n` commits to pull.
+fn behind_text(n: u64) -> String {
+    format!("{} Behind (Pending Pull)", commits(n))
+}
+
+/// A changed file's row in `file`: its change in a badge, its name in bold, its folder and its `size`.
+fn changed_file_ui(ui: &mut Ui, file: Rect, change: &Change, size: &str) {
+    let t = ui.theme().clone();
+    let kind_theme = match change.kind {
+        ChangeKind::Add => "success",
+        ChangeKind::Delete => "danger",
+        ChangeKind::Conflict => "warning",
+        ChangeKind::Modify => "info",
+    };
+    let (badge_bg, badge_ink) = crate::widgets::filled(ui, kind_theme).unwrap_or((ui.theme().accent, Color::WHITE));
+    let (text_size, small) = (t.text_size, t.small_text_size);
+    let mut x = file.min.x + 6.0;
+    let end = file.max.x - 6.0;
+    let mut text_ui = ui.child_ui_clipped(file, Direction::Vertical);
+    // The change in its badge
+    let (g, _) = text_ui.layout_text_fitted(change.kind.label(), small, (end - x).max(0.0));
+    let badge = Rect::from_min_size(vec2(x, file.center().y - g.size.y / 2.0 - 1.0), vec2(g.size.x + 8.0, g.size.y + 2.0));
+    text_ui.paint_rect(badge, badge_bg, t.radius);
+    text_ui.paint_galley(badge.min + vec2(4.0, 1.0), &g, badge_ink);
+    x = badge.max.x + 8.0;
+    // The name, its folder and its size, each ended with "…" where the row has no more room (the size
+    // kept whole while there's room for it after the name)
+    let size_w = if size.is_empty() { 0.0 } else { text_ui.layout_text(size, small, None).size.x + 8.0 };
+    let parts = [(change.name.clone(), text_size, true), (change.folder.clone(), small, false), (size.to_string(), small, false)];
+    for (i, (text, size, bold)) in parts.iter().enumerate() {
+        if text.is_empty() || x >= end - 4.0 {
+            continue;
+        }
+        // (The name and folder leave the size its room)
+        let keep = if i < 2 { size_w } else { 0.0 };
+        let room = (end - x - keep).max(40.0).min(end - x);
+        let (g, _) = text_ui.layout_text_fitted(text, *size, room);
+        let at = vec2(x, file.center().y - g.size.y / 2.0);
+        let ink = if *bold { t.strong_text } else { t.weak_text };
+        text_ui.paint_galley(at, &g, ink);
+        if *bold {
+            text_ui.paint_galley(at + vec2(0.6, 0.0), &g, ink);
+        }
+        x += g.size.x + 8.0;
+    }
+}
+
 /// The primary button's press on a diff. Its lines are clicked to open them in Files and dragged over to select their
 /// text, and a press with text selected takes the selection away, so only a press let go where it was, with nothing
 /// selected, is a click.
@@ -2973,7 +3028,7 @@ mod tests {
     }
 
     /// A project that is a git repo with one commit, then a file changed and one added.
-    async fn project() -> (AppCtx, tempfile::TempDir) {
+    pub(super) async fn project() -> (AppCtx, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -3516,7 +3571,7 @@ mod tests {
         until(&git, &mut harness, |g| g.message == "Fix the login\nCloses #3").await;
     }
 
-    async fn until(git: &Rc<RefCell<Git>>, harness: &mut Harness<'_>, done: impl Fn(&Git) -> bool) {
+    pub(super) async fn until(git: &Rc<RefCell<Git>>, harness: &mut Harness<'_>, done: impl Fn(&Git) -> bool) {
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 harness.step();
@@ -3578,7 +3633,7 @@ mod tests {
         .unwrap_or_else(|_| panic!("both trusted: {}", trusted()));
     }
 
-    fn screen(app: &AppCtx) -> (Rc<RefCell<Git>>, Harness<'static>) {
+    pub(super) fn screen(app: &AppCtx) -> (Rc<RefCell<Git>>, Harness<'static>) {
         let git = Rc::new(RefCell::new(Git::new(app.clone(), Arc::new(|| {}))));
         let drawn = git.clone();
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
@@ -4488,6 +4543,10 @@ mod tests {
         assert_eq!(
             sync_status(&json!({ "hasUpstream": true, "ahead": 2, "behind": 0 })).0,
             "2 Commits Ahead (Pending Push)"
+        );
+        assert_eq!(
+            sync_status(&json!({ "hasUpstream": true, "ahead": 1, "behind": 1 })).0,
+            "1 Commit Ahead (Pending Push), 1 Commit Behind (Pending Pull)"
         );
         assert_eq!(
             sync_status(&json!({ "hasUpstream": false })).1,

@@ -15,6 +15,7 @@ pub use explorer::is_folder_not_found;
 pub(crate) mod favorites;
 pub(crate) mod file_server;
 pub(crate) mod git_controller;
+pub(crate) mod git_history;
 pub mod highlight;
 pub(crate) mod languages;
 pub mod theme_packages;

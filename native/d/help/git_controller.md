@@ -18,6 +18,16 @@ subtitle: ""
 - **Remote Operations**: Use **Fetch** to check for updates, **Pull** to safely merge remote changes, **Push** to send local commits, or **Force Pull** to move the branch to the remote's. Force Pull asks first: every uncommitted change to a tracked file is discarded, and the branch's commits not yet pushed are dropped from it.
 - **Beside your tools**: At the right of the title, **Open in GitKraken** opens the repo chosen in GitKraken, and **Open in VS Code** the project in VS Code, when they're installed. **Git Across Repos** beside them does the same pull, branch, commit, push or script in many projects at once.
 
+<!-- tab: History -->
+
+- **Incoming**: The commits a pull would bring in, seen before you pull. The tab's name says how many there are. **All incoming changes**, first in the list, shows every one of them together. Opening the tab checks the remote for newer commits, at most once a minute; **Fetch** checks at once.
+- **History**: The commits of the branch checked out, newest first, with more read as you scroll. A commit marked **Not pushed** is only on this computer. A **Merge** shows what it brought into the branch.
+- **What a commit changed**: Choose a commit to see its whole message, who made it and when, and the files it changed. Choose a file to compare it before and after that commit, side by side, with **Show Full File** and **Raw** or **Preview** as on the Commit tab. The up and down arrow keys move through the commits, or the files.
+- **Finding**: **Find commits** looks in each commit's message, author and id. **Filter files** shows only the files whose path contains that text.
+- When the window is narrow, the commits and a file's changes show one at a time: choose a file for its changes, and **Commits** to go back.
+
+Looking at history changes nothing in your repo or your files.
+
 <!-- tab: Secrets -->
 
 - **Checked before every commit**: Every commit, from the Git Controller, its queue or Git Across Repos, is checked first for secrets in what it adds: the values of your secret variables (the project's and the global ones), git tokens and the secret settings of the plugins set up in the project (such as GitHub's token), which Task Proxy knows exactly; common key shapes (GitHub, GitLab, AWS, Azure, Stripe, Slack, Google, OpenAI, Anthropic, npm, SendGrid, private key blocks, connection strings with passwords); and files that usually hold secrets, such as `.env`, `*.pem` or `id_rsa`, when they aren't ignored. A commit with one is stopped, nothing is committed, and the **Secrets** tab opens with what was found (its count shows on the tab, such as **Secrets (2)**).

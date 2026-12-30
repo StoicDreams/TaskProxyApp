@@ -205,8 +205,11 @@ impl Git {
 
     /// What a tab loads when it's opened.
     pub(super) fn tab_opened(&mut self) {
-        if self.tab == Tab::Ignore {
-            self.load_ignores();
+        match self.tab {
+            Tab::Ignore => self.load_ignores(),
+            // (What's incoming is as new as the last fetch)
+            Tab::History => self.fetch_quietly(),
+            _ => {}
         }
     }
 
@@ -215,6 +218,7 @@ impl Git {
         let review = crate::ai::is_on(&self.app, "review");
         [
             Tab::Commit,
+            Tab::History,
             Tab::Review,
             Tab::Secrets,
             Tab::Branches,

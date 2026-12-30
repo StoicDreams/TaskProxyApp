@@ -744,6 +744,10 @@ mod tests {
         "fetch_project_remotes",
         "get_git_change_stats",
         "get_git_file_diff",
+        // What was committed, as a pending file's changes are
+        "git_history",
+        "git_commit_changes",
+        "git_commit_file",
         "get_git_repos",
         "get_git_branches",
         "get_git_remote_status",
