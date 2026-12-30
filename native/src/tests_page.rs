@@ -73,9 +73,9 @@ enum Incoming {
     /// A test's runs, by its id.
     History(String, Result<Value, String>),
     /// The project's coverage (`tests_coverage`), for the project read.
-    Coverage(String, Result<Value, String>),
+    Coverage(u64, String, Result<Value, String>),
     /// Whether each framework's coverage tool is installed (`tests_coverage_tools`), for the project read.
-    Tools(String, Result<Value, String>),
+    Tools(u64, String, Result<Value, String>),
     /// A coverage tool's install started in Terminals (its terminal), or couldn't.
     Installing(Result<String, String>),
     /// What a framework needs (a TRX report) is being added in Terminals (its terminal), or couldn't be.
@@ -408,7 +408,7 @@ impl TestsPage {
         let number = self.asked;
         let listed_for = project.clone();
         self.call("tests_list", json!({}), move |r| Incoming::Listed(number, listed_for, r));
-        self.call("tests_coverage", json!({}), move |r| Incoming::Coverage(project, r));
+        self.call("tests_coverage", json!({}), move |r| Incoming::Coverage(number, project, r));
         if let Some(id) = self.chosen.clone().filter(|id| self.items.iter().any(|i| i.id == *id)) {
             self.read_history(&id);
         }
@@ -482,26 +482,36 @@ impl TestsPage {
                     if !self.trust.ask_if_refused(&self.app, &err, retry.clone()) {
                         match retry {
                             Retry::Coverage(_) => self.coverage.note = Some((err, "danger")),
-                            _ => self.note = Some((err, "danger")),
+                            _ => self.say(err),
                         }
                     }
                 }
-                Incoming::ReposKept(Ok(true)) => self.find(),
-                Incoming::ReposKept(Ok(false)) => again = true,
-                Incoming::ReposKept(Err(err)) => self.note = Some((err, "danger")),
+                Incoming::ReposKept(Ok(find)) => {
+                    again = true;
+                    if find {
+                        self.find();
+                    }
+                    // (Their coverage tools, when they were looked for)
+                    if self.coverage.asked_tools {
+                        self.ask_tools();
+                    }
+                }
+                Incoming::ReposKept(Err(err)) => self.say(err),
                 Incoming::History(id, result) => {
                     if self.chosen.as_deref() == Some(id.as_str()) {
                         self.history = Some((id, result));
                     }
                 }
-                Incoming::Coverage(project, result) => {
-                    if self.project.as_deref() == Some(project.as_str()) {
+                // (An older answer coming after a newer one is of the repositories ticked before)
+                Incoming::Coverage(number, project, result) => {
+                    if number > self.coverage.taken && self.project.as_deref() == Some(project.as_str()) {
+                        self.coverage.taken = number;
                         self.coverage.read = Some(result);
                         self.coverage.rev += 1;
                     }
                 }
-                Incoming::Tools(project, result) => {
-                    if self.project.as_deref() == Some(project.as_str()) {
+                Incoming::Tools(number, project, result) => {
+                    if number == self.coverage.tools_asked && self.project.as_deref() == Some(project.as_str()) {
                         self.coverage.tools = Some(result);
                     }
                 }
@@ -532,6 +542,12 @@ impl TestsPage {
         if again {
             self.read();
         }
+    }
+
+    /// Says `err` on the tab shown, where what failed was pressed.
+    fn say(&mut self, err: String) {
+        let note = if self.tab == 1 { &mut self.coverage.note } else { &mut self.note };
+        *note = Some((err, "danger"));
     }
 
     /// Runs `pick` (`scope`, and `ids` for some tests) of the project's tests.
@@ -645,59 +661,12 @@ impl TestsPage {
         ui.scroll_area("tests-page", f32::INFINITY, |ui| self.body_ui(ui));
     }
 
-    fn body_ui(&mut self, ui: &mut Ui) {
-        let top = ui.cursor().y;
-        // (What's drawn of the listing, taken from it: never the whole listing, every test in it, copied each frame)
-        let (listing, running, last_run, errors, setup, frameworks, parts, at_once, repos, solutions) = match &self.listed {
-            None => {
-                ui.weak("Reading the tests…");
-                return;
-            }
-            Some(Err(err)) => {
-                crate::widgets::alert(ui, &format!("The tests can't be read: {err}"), "danger", false);
-                return;
-            }
-            Some(Ok(listed)) => (
-                listed["listing"] == true,
-                listed["running"].as_str().map(String::from),
-                listed["lastRun"].is_object().then(|| last_run_text(&listed["lastRun"])),
-                listed["errors"].as_array().into_iter().flatten().map(|e| format!("{} couldn't list its tests: {}", e["label"].as_str().unwrap_or_default(), e["error"].as_str().unwrap_or_default())).collect::<Vec<_>>(),
-                listed["setup"].as_array().into_iter().flatten().map(|n| (n["name"].as_str().unwrap_or_default().to_string(), n["install"].as_str().unwrap_or_default().to_string(), n["why"].as_str().unwrap_or_default().to_string())).collect::<Vec<_>>(),
-                listed["frameworks"].as_array().into_iter().flatten().filter_map(|f| f["label"].as_str().map(String::from)).collect::<Vec<_>>(),
-                // (The parts of what runs now, else of the last run)
-                if listed["running"].is_string() { &listed["parts"] } else { &listed["lastRun"]["parts"] }.as_array().into_iter().flatten().map(part_text).collect::<Vec<_>>(),
-                listed["atOnce"].as_u64().map_or(DEFAULT_AT_ONCE, |n| n as usize),
-                listed["repos"].as_array().into_iter().flatten().filter_map(|r| Some((r["repo"].as_str()?.to_string(), r["chosen"] == true))).collect::<Vec<_>>(),
-                listed["solutions"].as_array().into_iter().flatten().filter_map(|r| Some((r["solution"].as_str()?.to_string(), r["chosen"] == true))).collect::<Vec<_>>(),
-            ),
-        };
-        let has_tests = !self.items.is_empty();
-        let failing = self.failing();
-        let actions = [
-            crate::widgets::Action::icon(FIND, "search", "secondary").enabled(!listing),
-            crate::widgets::Action::icon(RUN_CHANGED, "code-branch", "secondary").enabled(has_tests && running.is_none()),
-            crate::widgets::Action::icon(RUN_FAILED, "repeat", "secondary").enabled(failing > 0 && running.is_none()),
-            crate::widgets::Action::icon(RUN_ALL, "play", "primary").enabled(has_tests && running.is_none()),
-        ];
-        let mut on_save = taskproxy::shell_view::project_value(&self.app, ON_SAVE_KEY).is_some_and(|(_, v)| v == true);
-        // (How many parts run at once on this computer, beside Run on Save: a dropdown as narrow as its numbers)
-        let choices: Vec<String> = (1..=MOST_AT_ONCE).map(|n| n.to_string()).collect();
-        let named: Vec<&str> = choices.iter().map(String::as_str).collect();
-        let mut chosen = at_once.clamp(1, MOST_AT_ONCE) - 1;
-        let ((switched, picked), pressed) = crate::widgets::action_row(
-            ui,
-            |ui| {
-                let switched = crate::widgets::row_checkbox(ui, &mut on_save, RUN_ON_SAVE).changed();
-                (switched, ui.combo(AT_ONCE, &mut chosen, &named).changed())
-            },
-            &actions,
-        );
-        if switched {
-            self.set_on_save(on_save);
-        }
-        if picked {
-            self.set_at_once(chosen + 1);
-        }
+    /// The repositories and .NET solutions worked in, each ticked, above both tabs' own (the same choices, kept with
+    /// the project).
+    fn filters_ui(&mut self, ui: &mut Ui) {
+        let Some(Ok(listed)) = &self.listed else { return };
+        let of = |list: &str, name: &str| listed[list].as_array().into_iter().flatten().filter_map(|r| Some((r[name].as_str()?.to_string(), r["chosen"] == true))).collect::<Vec<_>>();
+        let (repos, solutions) = (of("repos", "repo"), of("solutions", "solution"));
         // (A project holding several repositories: which of them have their tests found and run)
         if !repos.is_empty() {
             let mut ticks: Vec<bool> = repos.iter().map(|(_, on)| *on).collect();
@@ -742,6 +711,60 @@ impl TestsPage {
                 self.set_solutions(chosen);
             }
         }
+    }
+
+    fn body_ui(&mut self, ui: &mut Ui) {
+        let top = ui.cursor().y;
+        // (What's drawn of the listing, taken from it: never the whole listing, every test in it, copied each frame)
+        let (listing, running, last_run, errors, setup, frameworks, parts, at_once) = match &self.listed {
+            None => {
+                ui.weak("Reading the tests…");
+                return;
+            }
+            Some(Err(err)) => {
+                crate::widgets::alert(ui, &format!("The tests can't be read: {err}"), "danger", false);
+                return;
+            }
+            Some(Ok(listed)) => (
+                listed["listing"] == true,
+                listed["running"].as_str().map(String::from),
+                listed["lastRun"].is_object().then(|| last_run_text(&listed["lastRun"])),
+                listed["errors"].as_array().into_iter().flatten().map(|e| format!("{} couldn't list its tests: {}", e["label"].as_str().unwrap_or_default(), e["error"].as_str().unwrap_or_default())).collect::<Vec<_>>(),
+                listed["setup"].as_array().into_iter().flatten().map(|n| (n["name"].as_str().unwrap_or_default().to_string(), n["install"].as_str().unwrap_or_default().to_string(), n["why"].as_str().unwrap_or_default().to_string())).collect::<Vec<_>>(),
+                listed["frameworks"].as_array().into_iter().flatten().filter_map(|f| f["label"].as_str().map(String::from)).collect::<Vec<_>>(),
+                // (The parts of what runs now, else of the last run)
+                if listed["running"].is_string() { &listed["parts"] } else { &listed["lastRun"]["parts"] }.as_array().into_iter().flatten().map(part_text).collect::<Vec<_>>(),
+                listed["atOnce"].as_u64().map_or(DEFAULT_AT_ONCE, |n| n as usize),
+            ),
+        };
+        let has_tests = !self.items.is_empty();
+        let failing = self.failing();
+        let actions = [
+            crate::widgets::Action::icon(FIND, "search", "secondary").enabled(!listing),
+            crate::widgets::Action::icon(RUN_CHANGED, "code-branch", "secondary").enabled(has_tests && running.is_none()),
+            crate::widgets::Action::icon(RUN_FAILED, "repeat", "secondary").enabled(failing > 0 && running.is_none()),
+            crate::widgets::Action::icon(RUN_ALL, "play", "primary").enabled(has_tests && running.is_none()),
+        ];
+        let mut on_save = taskproxy::shell_view::project_value(&self.app, ON_SAVE_KEY).is_some_and(|(_, v)| v == true);
+        // (How many parts run at once on this computer, beside Run on Save: a dropdown as narrow as its numbers)
+        let choices: Vec<String> = (1..=MOST_AT_ONCE).map(|n| n.to_string()).collect();
+        let named: Vec<&str> = choices.iter().map(String::as_str).collect();
+        let mut chosen = at_once.clamp(1, MOST_AT_ONCE) - 1;
+        let ((switched, picked), pressed) = crate::widgets::action_row(
+            ui,
+            |ui| {
+                let switched = crate::widgets::row_checkbox(ui, &mut on_save, RUN_ON_SAVE).changed();
+                (switched, ui.combo(AT_ONCE, &mut chosen, &named).changed())
+            },
+            &actions,
+        );
+        if switched {
+            self.set_on_save(on_save);
+        }
+        if picked {
+            self.set_at_once(chosen + 1);
+        }
+        self.filters_ui(ui);
         if pressed[0].clicked() {
             self.find();
         }
@@ -1143,6 +1166,19 @@ mod tests {
         until(&mut h, "admin's gone", &|h| !h.tree().dump().contains("admin/tests/test_admin.py") && h.query(Role::CheckBox, "admin").is_some_and(|b| b.toggled == Some(false.into())));
         assert!(h.tree().dump().contains("shop/tests/test_shop.py"));
         assert_eq!(taskproxy::shell_view::project_value(&app, REPOS_KEY).map(|(_, v)| v), Some(json!(["shop"])));
+        // The Coverage tab has the same choice: only shop's tool is said missing, then admin's too once ticked there
+        h.click(Role::Tab, "Coverage");
+        until(&mut h, "shop's tool", &|h| h.tree().dump().contains("shop: pytest-cov"));
+        assert!(!h.tree().dump().contains("admin: pytest-cov"), "{}", h.tree().dump());
+        assert_eq!(h.get(Role::CheckBox, "admin").toggled, Some(false.into()));
+        h.click(Role::CheckBox, "admin");
+        until(&mut h, "admin's tool too", &|h| h.tree().dump().contains("admin: pytest-cov") && h.query(Role::CheckBox, "admin").is_some_and(|b| b.toggled == Some(true.into())));
+        assert_eq!(taskproxy::shell_view::project_value(&app, REPOS_KEY).map(|(_, v)| v), Some(json!(["admin", "shop"])));
+        // None ticked: said, not that the project has no tests
+        h.click(Role::CheckBox, "admin");
+        until(&mut h, "admin off", &|h| h.query(Role::CheckBox, "admin").is_some_and(|b| b.toggled == Some(false.into())));
+        h.click(Role::CheckBox, "shop");
+        until(&mut h, "none", &|h| h.tree().dump().contains("No repository is ticked"));
     }
 
     /// Finding tests in a project not trusted yet asks to trust it, in a dialog whose Trust Project trusts it and finds

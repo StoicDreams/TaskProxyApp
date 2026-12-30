@@ -889,11 +889,11 @@ pub fn tests_history(app: &AppCtx, id: &str) -> Result<Value, String> {
     Ok(json!({ "runs": runs.into_iter().rev().collect::<Vec<_>>(), "flaky": flaky }))
 }
 
-/// The open project's coverage, each framework's from the latest run that collected it: summaries of all and each
+/// The open project's coverage in the repositories chosen, each framework's from the latest run that collected it: summaries of all and each
 /// project in the repository, its files with their counts, and why a framework's last coverage run gave none.
 pub fn tests_coverage(app: &AppCtx) -> Result<Value, String> {
     let root = open_root(app)?;
-    Ok(coverage_of(app, &root)?.view())
+    Ok(coverage_of(app, &root)?.view(&scope_of(app, &root)))
 }
 
 /// The lines of the open project's file at `path` (from its root) with coverage, as `[line, "c"|"p"|"u"]` (from 1),
@@ -963,28 +963,61 @@ pub fn failed_lines(root: &Path, kept: &Kept, path: &str) -> Vec<u32> {
 }
 
 /// Whether each framework the open project uses can collect coverage here: `ready`, `missing` (what's missing and
-/// the command installing it, for Terminals) or `unavailable` (why). Looking runs commands, so it needs a trusted
-/// project.
+/// the command installing it, for Terminals), `partly` (missing in some of its repositories only) or `unavailable`
+/// (why). Looking runs commands, so it needs a trusted project.
 pub async fn tests_coverage_tools(app: &AppCtx) -> Result<Value, String> {
     let root = open_root(app)?;
     trusted_target(app)?;
+    let scope = scope_of(app, &root);
+    let solutions = chosen_solutions(app);
     let os = crate::os::of(app);
     let env = super::project_env::for_project(app, &root).await;
     crate::app::spawn_blocking(move || {
-        let found: Vec<Framework> = Framework::ALL.into_iter().filter(|f| f.found_in(&root)).collect();
-        let lister = Lister { os: os.as_ref(), root: &root, env: &env, solutions: &[] };
-        found
-            .iter()
-            .map(|f| match coverage::tool_for(&lister, *f) {
-                coverage::Tool::Ready => json!({ "framework": f, "label": f.label(), "state": "ready" }),
-                coverage::Tool::Missing { what, install } => json!({ "framework": f, "label": f.label(), "state": "missing", "why": what, "install": install }),
-                coverage::Tool::Unavailable(why) => json!({ "framework": f, "label": f.label(), "state": "unavailable", "why": why }),
+        frameworks_in(&root, &scope)
+            .into_iter()
+            .map(|f| {
+                // (In each repository, from its own folder, as its tests are run: 2026-12-30, looked for in the folder
+                // holding them, a repository's missing tool wasn't said, and its coverage run gave no report)
+                let found = scope.iter().map(|repo| (repo, repos::folder(&root, repo))).filter(|(_, folder)| f.found_in(folder)).map(|(repo, folder)| {
+                    let mine: Vec<String> = solutions.iter().filter_map(|s| repos::within(repo, s)).collect();
+                    let lister = Lister { os: os.as_ref(), root: &folder, env: &env, solutions: &mine };
+                    (repo.clone(), coverage::tool_for(&lister, f))
+                });
+                tool_view(&root, f, found.collect())
             })
             .collect::<Vec<_>>()
     })
     .await
     .map(|tools| json!({ "tools": tools }))
     .map_err(|_| String::from("The coverage tools couldn't be looked for."))
+}
+
+/// `tests_coverage_tools`' answer for one framework, from what was found in each repository using it.
+fn tool_view(root: &Path, framework: Framework, found: Vec<(String, coverage::Tool)>) -> Value {
+    let ready = found.iter().any(|(_, tool)| *tool == coverage::Tool::Ready);
+    let (mut why, mut install, mut installs) = (Vec::new(), Vec::<String>::new(), false);
+    for (repo, tool) in found {
+        let named = |text: String| if repo.is_empty() { text } else { format!("{repo}: {text}") };
+        match tool {
+            coverage::Tool::Ready => {}
+            coverage::Tool::Unavailable(text) => why.push(named(text)),
+            coverage::Tool::Missing { what, install: command } => {
+                installs = true;
+                why.push(named(what));
+                if !repo.is_empty() {
+                    install.push(format!("Set-Location -LiteralPath {}", q(&repos::folder(root, &repo).to_string_lossy())));
+                }
+                install.push(command);
+            }
+        }
+    }
+    let state = match (why.is_empty(), ready, installs) {
+        (true, ..) => "ready",
+        (_, true, _) => "partly",
+        (_, _, true) => "missing",
+        _ => "unavailable",
+    };
+    json!({ "framework": framework, "label": framework.label(), "state": state, "why": why.join("\n"), "install": install.join("\n") })
 }
 
 /// Refuses until the open project is trusted: listing and running build and run its code.
@@ -1215,16 +1248,8 @@ pub async fn tests_run(app: AppCtx, pick: Pick) -> Result<Value, String> {
                     Ok(())
                 } else {
                     change_coverage(&app, &root, |c| {
-                        for (framework, found) in ran.coverage {
-                            match found {
-                                Ok((files, measured)) => {
-                                    c.errors.remove(&framework);
-                                    c.frameworks.insert(framework, coverage::FrameworkCoverage { at, files, measured });
-                                }
-                                Err(err) => {
-                                    c.errors.insert(framework, err);
-                                }
-                            }
+                        for (framework, repo, found) in ran.coverage {
+                            c.record(framework, &repo, at, found);
                         }
                     })
                 };
@@ -1269,7 +1294,7 @@ struct RepoRun {
 struct RunResult {
     outcomes: Vec<Outcome>,
     state: String,
-    coverage: Vec<(Framework, Result<Covered, String>)>,
+    coverage: Vec<(Framework, String, Result<Covered, String>)>,
 }
 
 /// The outcomes of `found` that are of tests that ran: a test not chosen (`ids`) that a report calls skipped was left
@@ -1419,28 +1444,22 @@ async fn run_now(app: &AppCtx, root: &Path, scope: &[String], target: &runs::Run
         Err(errors.join(" "))
     } else {
         let coverage = match with_coverage {
-            // (Each repository's, its files named from the project's root, joined by framework)
+            // (Each repository's own, its files named from the project's root)
             Some(settings) => {
-                let mut joined: Vec<(Framework, Result<Covered, String>)> = Vec::new();
+                let solutions = chosen_solutions(app);
+                let mut found = Vec::new();
                 for group in &groups {
+                    let mine: Vec<String> = solutions.iter().filter_map(|s| repos::within(&group.repo, s)).collect();
                     for (f, _) in group.plans.iter().filter(|(_, filters)| filters.is_none()) {
-                        let found = coverage::reports_of(&group.folder, *f, &group.dir, since).map(|r| {
-                            let files = coverage::files_of(&group.folder, &r).into_iter().map(|c| coverage::FileCoverage { path: repos::path(&group.repo, &c.path), group: repos::path(&group.repo, &c.group), ..c }).collect::<Vec<_>>();
-                            (files, coverage::measured(&group.folder, *f, settings))
+                        let covered = coverage::reports_of(&group.folder, *f, &group.dir, since, &mine).map(|r| {
+                            let named = |c: &str| if c == "." && !group.repo.is_empty() { group.repo.clone() } else { repos::path(&group.repo, c) };
+                            let files = coverage::files_of(&group.folder, &r).into_iter().map(|c| coverage::FileCoverage { path: repos::path(&group.repo, &c.path), group: named(&c.group), ..c }).collect::<Vec<_>>();
+                            (files, coverage::measured(&group.folder, *f, settings, &mine))
                         });
-                        let found = if several { found.map_err(|e| format!("{}: {e}", group.repo)) } else { found };
-                        match (joined.iter_mut().find(|(j, _)| j == f), found) {
-                            (Some((_, Ok((files, measured)))), Ok((more, also))) => {
-                                files.extend(more);
-                                measured.extend(also);
-                            }
-                            (Some((_, Ok(_))), Err(err)) => joined.iter_mut().find(|(j, _)| j == f).unwrap().1 = Err(err),
-                            (Some(_), _) => {}
-                            (None, found) => joined.push((*f, found)),
-                        }
+                        found.push((*f, group.repo.clone(), covered));
                     }
                 }
-                joined
+                found
             }
             None => Vec::new(),
         };

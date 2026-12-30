@@ -6,9 +6,13 @@
 //! - Microsoft.Testing.Platform (`mtp.rs`): listed with `--solution`/`--project` and `--list-tests`, each test project
 //!   run on its own with its framework's filter and TRX report (or its console output read), coverage by Microsoft's
 //!   code coverage or coverlet's MTP extension.
+//!
+//! Where a test project references none of its runner's coverage packages, the `dotnet-coverage` tool measures its run
+//! from outside, with the project left as it is (`outside`).
 
 pub mod feeds;
 mod mtp;
+pub mod outside;
 pub mod projects;
 
 use super::coverage::{DOTNET_COLLECT, Tool};
@@ -281,7 +285,14 @@ pub fn script(root: &Path, filters: Option<&[Filter]>, dir: &Path, coverage: boo
         }
     }
     let mut lines = Vec::new();
-    for (target, options, chosen) in plan {
+    // (A target holding a test project that can't collect its own coverage is measured from outside)
+    let outside: Vec<bool> = plan.iter().map(|(target, _, _)| coverage && held_by(root, &projects, target).iter().any(|p| !collects(root, p))).collect();
+    if outside.contains(&true) {
+        lines.extend(outside::prepare(root, &projects, dir));
+    }
+    for ((target, options, chosen), outside) in plan.into_iter().zip(outside) {
+        let at = lines.len();
+        let coverage = coverage && !outside;
         match runner_for(root, &target) {
             Runner::Mtp => {
                 let project = options.as_ref().and_then(|o| projects.iter().find(|p| p.path == *o));
@@ -294,31 +305,64 @@ pub fn script(root: &Path, filters: Option<&[Filter]>, dir: &Path, coverage: boo
                 lines.push(format!("& dotnet test {}{filter} --logger trx --results-directory {}{collect}", q(&target), q(&folder().to_string_lossy())));
             }
         }
+        if outside {
+            let plain = lines.split_off(at);
+            for line in plain {
+                lines.extend(outside::around(&line, &dir.join(format!("dotnet-outside-{}", lines.len()))));
+            }
+        }
     }
     lines
 }
 
-/// What a whole coverage run of the project at `root` measures: each solution or project run.
-pub fn measured(root: &Path) -> Vec<String> {
-    run_targets(root, &test_projects(root), &[], true).into_iter().map(|(t, _)| format!("{t}, built in its Debug configuration")).collect()
+/// What a whole coverage run of the project at `root` measures: each solution (of those `chosen`, `targets`) or
+/// project run.
+pub fn measured(root: &Path, solutions: &[String]) -> Vec<String> {
+    run_targets(root, &test_projects(root), &targets(root, solutions), true).into_iter().map(|(t, _)| format!("{t}, built in its Debug configuration")).collect()
 }
 
-/// Whether every test project of the project at `root` can collect coverage: coverlet.collector under VSTest,
-/// Microsoft's code coverage or coverlet's MTP extension under MTP (coverlet.collector works only with VSTest).
-pub fn coverage_tool(root: &Path) -> Tool {
-    let mut why = Vec::new();
-    let mut install = Vec::new();
-    for project in test_projects(root) {
-        let mtp = runner_for(root, &project.path) == Runner::Mtp;
-        if mtp && project.mtp_coverage(Path::new("coverage.xml")).is_none() {
-            why.push(format!("{} runs under Microsoft.Testing.Platform, where coverlet.collector doesn't collect coverage: it needs {} (or coverlet.MTP).", project.path, projects::COVERAGE_PACKAGE));
-            install.push(format!("& dotnet add {} package {}", q(&project.path), projects::COVERAGE_PACKAGE));
-        } else if !mtp && !project.has(projects::COVERLET_COLLECTOR) {
-            why.push(format!("{} doesn't reference coverlet.collector, which XPlat Code Coverage needs.", project.path));
-            install.push(format!("& dotnet add {} package coverlet.collector", q(&project.path)));
-        }
+/// The test projects of `projects` that a run of `target` (a solution or project, from `root`) runs.
+fn held_by<'p>(root: &Path, projects: &'p [Project], target: &str) -> Vec<&'p Project> {
+    let held = if target.to_lowercase().contains(".sln") { solution_projects(root, target) } else { vec![target.to_string()] };
+    projects.iter().filter(|p| held.is_empty() || held.iter().any(|h| h.eq_ignore_ascii_case(&p.path))).collect()
+}
+
+/// Whether `project` collects coverage itself: by coverlet.collector under VSTest, by Microsoft's code coverage or
+/// coverlet's MTP extension under MTP (coverlet.collector works only with VSTest).
+fn collects(root: &Path, project: &Project) -> bool {
+    match runner_for(root, &project.path) {
+        Runner::Mtp => project.mtp_coverage(Path::new("coverage.xml")).is_some(),
+        Runner::VsTest => project.has(projects::COVERLET_COLLECTOR),
     }
-    if why.is_empty() { Tool::Ready } else { Tool::Missing { what: why.join("\n"), install: install.join("\n") } }
+}
+
+/// Whether every test project run in the project `lister` lists in (`targets`, of its solutions chosen) can have its
+/// coverage collected: by itself, or else by `dotnet-coverage` when it's installed.
+pub fn coverage_tool(lister: &Lister) -> Tool {
+    let Some(what) = cant_collect(lister.root, lister.solutions) else { return Tool::Ready };
+    match lister.command(outside::LOOK) {
+        Ok(said) if said.contains("ready") => Tool::Ready,
+        Ok(_) => Tool::Missing { what, install: String::from(outside::INSTALL) },
+        Err(err) => Tool::Unavailable(format!("dotnet-coverage couldn't be looked for: {err}")),
+    }
+}
+
+/// Why the test projects run in the project at `root` need `dotnet-coverage`: those that can't collect their own
+/// coverage. None when each can.
+pub fn cant_collect(root: &Path, solutions: &[String]) -> Option<String> {
+    // (Only the projects a run would run: one in a solution not chosen isn't asked for)
+    let projects = test_projects(root);
+    let mut left: Vec<&str> = targets(root, solutions).iter().flat_map(|t| held_by(root, &projects, t)).filter(|p| !collects(root, p)).map(|p| p.path.as_str()).collect();
+    left.sort();
+    left.dedup();
+    // (Said once for all of them: a solution of 15 test projects said it 15 times)
+    let named = match left.as_slice() {
+        [] => return None,
+        [one] => format!("{one} references"),
+        [first, ..] => format!("{} test projects ({first} and {} more) reference", left.len(), left.len() - 1),
+    };
+    let package = if runner_for(root, left[0]) == Runner::Mtp { "no coverage package that works under Microsoft.Testing.Platform (coverlet.collector doesn't)" } else { "no coverlet.collector" };
+    Some(format!("{named} {package}. dotnet-coverage collects their coverage without changing them, but isn't installed."))
 }
 
 /// What the project at `root`'s test projects need for their results to be read fully: under MTP, a TRX report where

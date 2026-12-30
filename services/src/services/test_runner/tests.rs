@@ -366,6 +366,82 @@ async fn a_run_with_coverage_keeps_each_files_lines() {
     assert_eq!(view["frameworks"][0]["files"][0]["path"], "src/cart.rs");
 }
 
+/// A folder of repositories: each one's coverage tool is looked for in its own folder, where its `global.json` says
+/// what runs its tests, and a run without the tool says what's missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repositorys_missing_coverage_tool_is_found_in_its_own_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root, played) = project(dir.path());
+    played.pwsh(|mut call| {
+        call.print("missing\n");
+        0
+    });
+    std::fs::remove_dir_all(root.join(".git")).unwrap();
+    let make = |repo: &str, package: &str| {
+        let folder = root.join(repo);
+        git2::Repository::init(&folder).unwrap();
+        std::fs::write(folder.join("global.json"), r#"{ "test": { "runner": "Microsoft.Testing.Platform" } }"#).unwrap();
+        for name in ["A.Test", "B.Test"] {
+            std::fs::create_dir_all(folder.join("tests").join(name)).unwrap();
+            std::fs::write(folder.join("tests").join(name).join(format!("{name}.csproj")), format!(r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="xunit.v3" /><PackageReference Include="{package}" /></ItemGroup></Project>"#)).unwrap();
+        }
+    };
+    make("ui", "coverlet.collector");
+    let of = |tools: Value| tools["tools"].as_array().unwrap().iter().find(|t| t["framework"] == "dotnet").cloned().unwrap();
+    let tool = of(tests_coverage_tools(&app).await.unwrap());
+    let why = "2 test projects (tests/A.Test/A.Test.csproj and 1 more) reference no coverage package that works under Microsoft.Testing.Platform (coverlet.collector doesn't). dotnet-coverage collects their coverage without changing them, but isn't installed.";
+    assert_eq!((tool["state"].as_str(), tool["why"].as_str()), (Some("missing"), Some(format!("ui: {why}").as_str())));
+    let install = tool["install"].as_str().unwrap();
+    let mut lines = install.lines();
+    assert!(lines.next().unwrap().starts_with("Set-Location -LiteralPath ") && lines.next() == Some("& dotnet tool install --global dotnet-coverage"), "from its own folder: {install}");
+    // (Its run, made without the tool, says why it gave none; one that failed for another reason doesn't)
+    let none = |dir: &Path| coverage::reports_of(&root.join("ui"), Framework::Dotnet, dir, std::time::SystemTime::now(), &[]).unwrap_err();
+    let results = dir.path().join("results");
+    std::fs::create_dir_all(&results).unwrap();
+    assert!(none(&results).starts_with(".NET's run wrote no coverage report"));
+    std::fs::write(results.join("dotnet-coverage-missing"), "").unwrap();
+    assert_eq!(none(&results), why);
+    // Another repository that can: coverage runs, and the one that can't is still said
+    make("api", "Microsoft.Testing.Extensions.CodeCoverage");
+    let tool = of(tests_coverage_tools(&app).await.unwrap());
+    assert_eq!((tool["state"].as_str(), tool["why"].as_str()), (Some("partly"), Some(format!("ui: {why}").as_str())));
+    // Only the repositories chosen on the page, and only the projects the solutions chosen hold, are looked in
+    let choose = |key: &str, chosen: Value| app.state::<CurrentProject>().lock().unwrap().data.insert(String::from(key), chosen);
+    choose(repos::REPOS_KEY, json!(["api"]));
+    assert_eq!(of(tests_coverage_tools(&app).await.unwrap())["state"], "ready");
+    choose(repos::REPOS_KEY, json!(["ui"]));
+    for (solution, name) in [("One.slnx", "A.Test"), ("Two.slnx", "B.Test")] {
+        std::fs::write(root.join("ui").join(solution), format!(r#"<Solution><Project Path="tests/{name}/{name}.csproj" /></Solution>"#)).unwrap();
+    }
+    choose(dotnet::SOLUTIONS_KEY, json!(["ui/Two.slnx"]));
+    let tool = of(tests_coverage_tools(&app).await.unwrap());
+    assert!(tool["why"].as_str().unwrap().starts_with("ui: tests/B.Test/B.Test.csproj references no coverage package "), "{tool}");
+}
+
+/// Each repository's coverage is kept on its own: a run of one, or one that gives no report, leaves the others' as
+/// they were, and only the repositories chosen are shown.
+#[test]
+fn each_repositorys_coverage_is_kept_and_shown_on_its_own() {
+    let file = |path: &str, covered: Vec<u32>| coverage::FileCoverage { path: String::from(path), group: path.split('/').next().unwrap().to_string(), covered, uncovered: vec![9], ..coverage::FileCoverage::default() };
+    let both = [String::from("api"), String::from("ui")];
+    let mut kept = coverage::CoverageKept::default();
+    kept.record(Framework::Vitest, "ui", 5, Ok((vec![file("ui/a.ts", vec![1])], vec![String::from("All")])));
+    kept.record(Framework::Vitest, "api", 6, Ok((vec![file("api/b.ts", vec![1, 2])], vec![String::from("All")])));
+    let paths = |v: &Value| v["frameworks"].as_array().unwrap().iter().flat_map(|f| f["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+    let view = kept.view(&both);
+    assert_eq!(paths(&view), vec!["ui/a.ts", "api/b.ts"]);
+    assert_eq!((view["frameworks"][0]["at"].as_u64(), &view["frameworks"][0]["measured"]), (Some(6), &json!(["api: All", "ui: All"])));
+    let ui = kept.view(&both[1..]);
+    assert_eq!((paths(&ui), ui["frameworks"][0]["at"].as_u64(), ui["frameworks"][0]["total"]["lines"].as_u64()), (vec![String::from("ui/a.ts")], Some(5), Some(2)));
+    // One runs again, and the other gives no report: neither loses what the other has
+    kept.record(Framework::Vitest, "ui", 7, Ok((vec![file("ui/c.ts", vec![1])], Vec::new())));
+    kept.record(Framework::Vitest, "api", 7, Err(String::from("none")));
+    let view = kept.view(&both);
+    assert_eq!((paths(&view), view["errors"][0]["error"].as_str()), (vec![String::from("api/b.ts"), String::from("ui/c.ts")], Some("api: none")));
+    assert_eq!(kept.view(&both[1..])["errors"], json!([]));
+    assert_eq!(kept.view(&[])["frameworks"], json!([]));
+}
+
 /// Red in Files: where a test failing in its latest run failed, its own line and the places its failure names in the
 /// project's own files (not the language's or a package's), whatever its framework writes; none once it passes.
 #[test]

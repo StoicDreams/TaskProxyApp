@@ -401,7 +401,7 @@ pub fn tool_for(lister: &Lister, framework: Framework) -> Tool {
                 Err(err) => Tool::Unavailable(format!("cargo-llvm-cov couldn't be looked for: {err}")),
             }
         }
-        Framework::Dotnet => super::dotnet::coverage_tool(root),
+        Framework::Dotnet => super::dotnet::coverage_tool(lister),
         Framework::Vitest => {
             if super::js::has_package(root, "@vitest/coverage-v8") || super::js::has_package(root, "@vitest/coverage-istanbul") {
                 Tool::Ready
@@ -516,8 +516,8 @@ fn cobertura_in(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// The reports a coverage run of `framework` in the project at `root` wrote (in `dir`, or a Playwright project's own
-/// written since `since`), read; or why there are none.
-pub fn reports_of(root: &Path, framework: Framework, dir: &Path, since: std::time::SystemTime) -> Result<Vec<Report>, String> {
+/// written since `since`), read; or why there are none (`solutions`: the .NET ones chosen there).
+pub fn reports_of(root: &Path, framework: Framework, dir: &Path, since: std::time::SystemTime, solutions: &[String]) -> Result<Vec<Report>, String> {
     let mut paths = Vec::new();
     match framework {
         // (One for each Cargo project)
@@ -542,17 +542,24 @@ pub fn reports_of(root: &Path, framework: Framework, dir: &Path, since: std::tim
     }
     let reports: Vec<Report> = paths.iter().filter_map(|p| std::fs::read_to_string(p).ok()).filter_map(|t| parse_any(&t).ok()).collect();
     if reports.is_empty() {
+        // (Tests whose coverage tool isn't installed run all the same, and write none)
+        if framework == Framework::Dotnet
+            && super::dotnet::outside::wasnt_installed(dir)
+            && let Some(why) = super::dotnet::cant_collect(root, solutions)
+        {
+            return Err(why);
+        }
         return Err(format!("{}'s run wrote no coverage report: see its output in the Tests terminal.", framework.label()));
     }
     Ok(reports)
 }
 
 /// What a coverage run of `framework` in the project at `root` measures, in words: which crates, projects or files,
-/// and how they're built.
-pub fn measured(root: &Path, framework: Framework, settings: Settings) -> Vec<String> {
+/// and how they're built (`solutions`: the .NET ones chosen there).
+pub fn measured(root: &Path, framework: Framework, settings: Settings, solutions: &[String]) -> Vec<String> {
     match framework {
         Framework::Cargo => super::cargo::measured(root, settings.all_features),
-        Framework::Dotnet => super::dotnet::measured(root),
+        Framework::Dotnet => super::dotnet::measured(root, solutions),
         Framework::Vitest => vec![if super::js::vitest_workspace(root) { String::from("Every project of the Vitest workspace, from the root") } else { String::from("The files the tests load, from the root") }],
         Framework::Playwright => vec![String::from("What the project's own coverage set-up collects")],
         Framework::Pytest => vec![String::from("Every Python file under the root (--cov), with branches")],
@@ -571,6 +578,18 @@ pub struct FrameworkCoverage {
     /// What the run measured, in words (`measured`).
     #[serde(default)]
     pub measured: Vec<String>,
+    /// Each repository's own latest run that collected it (`""` a project that is one, or holds none): `at` and
+    /// `measured` are of coverage kept before these were.
+    #[serde(default)]
+    pub repos: BTreeMap<String, RepoMeasured>,
+}
+
+/// When a repository's coverage was collected, and what the run measured there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoMeasured {
+    pub at: u64,
+    pub measured: Vec<String>,
 }
 
 /// A project's coverage: each framework's latest, and why a framework's last coverage run gave none.
@@ -579,8 +598,9 @@ pub struct FrameworkCoverage {
 pub struct CoverageKept {
     #[serde(default)]
     pub frameworks: BTreeMap<Framework, FrameworkCoverage>,
+    /// Why a framework's last coverage run gave none, by repository.
     #[serde(default)]
-    pub errors: BTreeMap<Framework, String>,
+    pub failed: BTreeMap<Framework, BTreeMap<String, String>>,
 }
 
 /// A summary of `files`: lines, those hit, each state's count, branches and those taken.
@@ -614,18 +634,50 @@ fn summary(name: &str, files: &[&FileCoverage]) -> Value {
 impl CoverageKept {
     /// Each framework's coverage as the Coverage tab shows it: its time, a summary of all and of each project in the
     /// repository, and its files with their counts and first line missed.
-    pub fn view(&self) -> Value {
+    /// Keeps what a run of `framework` in the repository `repo` gave: its files in place of that repository's last
+    /// (the others' stay: 2026-12-30, a run of one repository, or one whose neighbour gave no report, lost them), or
+    /// why it gave none, its last coverage kept.
+    pub fn record(&mut self, framework: Framework, repo: &str, at: u64, found: Result<(Vec<FileCoverage>, Vec<String>), String>) {
+        match found {
+            Err(err) => {
+                self.failed.entry(framework).or_default().insert(repo.to_string(), err);
+            }
+            Ok((files, measured)) => {
+                if let Some(failed) = self.failed.get_mut(&framework) {
+                    failed.remove(repo);
+                }
+                let kept = self.frameworks.entry(framework).or_insert_with(|| FrameworkCoverage { at, ..FrameworkCoverage::default() });
+                // (A project that was one repository and holds several now, or the other way: nothing of it stands)
+                if repo.is_empty() || kept.repos.contains_key("") {
+                    *kept = FrameworkCoverage { at, ..FrameworkCoverage::default() };
+                }
+                kept.files.retain(|f| super::repos::within(repo, &f.path).is_none());
+                kept.files.extend(files);
+                kept.repos.insert(repo.to_string(), RepoMeasured { at, measured });
+            }
+        }
+    }
+
+    /// What the Coverage tab shows of the repositories in `scope`.
+    pub fn view(&self, scope: &[String]) -> Value {
+        let shown = |f: &&FileCoverage| scope.iter().any(|r| super::repos::within(r, &f.path).is_some());
+        let named = |repo: &str, text: &str| if repo.is_empty() { text.to_string() } else { format!("{repo}: {text}") };
         let frameworks: Vec<Value> = self
             .frameworks
             .iter()
-            .map(|(framework, cov)| {
-                let all: Vec<&FileCoverage> = cov.files.iter().collect();
-                let mut names: Vec<&str> = cov.files.iter().map(|f| f.group.as_str()).collect();
+            .filter_map(|(framework, cov)| {
+                let all: Vec<&FileCoverage> = cov.files.iter().filter(shown).collect();
+                let runs: Vec<(&String, &RepoMeasured)> = cov.repos.iter().filter(|(r, _)| scope.contains(r)).collect();
+                if all.is_empty() && runs.is_empty() {
+                    return None;
+                }
+                let at = runs.iter().map(|(_, r)| r.at).max().unwrap_or(cov.at);
+                let measured: Vec<String> = if cov.repos.is_empty() { cov.measured.clone() } else { runs.iter().flat_map(|(repo, r)| r.measured.iter().map(|m| named(repo, m))).collect() };
+                let mut names: Vec<&str> = all.iter().map(|f| f.group.as_str()).collect();
                 names.sort();
                 names.dedup();
-                let groups: Vec<Value> = names.iter().map(|g| summary(g, &cov.files.iter().filter(|f| f.group == *g).collect::<Vec<_>>())).collect();
-                let files: Vec<Value> = cov
-                    .files
+                let groups: Vec<Value> = names.iter().map(|g| summary(g, &all.iter().copied().filter(|f| f.group == *g).collect::<Vec<_>>())).collect();
+                let files: Vec<Value> = all
                     .iter()
                     .map(|f| {
                         serde_json::json!({
@@ -640,10 +692,17 @@ impl CoverageKept {
                         })
                     })
                     .collect();
-                serde_json::json!({ "framework": framework, "label": framework.label(), "at": cov.at, "total": summary(framework.label(), &all), "groups": groups, "files": files, "measured": cov.measured })
+                Some(serde_json::json!({ "framework": framework, "label": framework.label(), "at": at, "total": summary(framework.label(), &all), "groups": groups, "files": files, "measured": measured }))
             })
             .collect();
-        let errors: Vec<Value> = self.errors.iter().map(|(f, e)| serde_json::json!({ "framework": f, "label": f.label(), "error": e })).collect();
+        let errors: Vec<Value> = self
+            .failed
+            .iter()
+            .filter_map(|(f, failed)| {
+                let said: Vec<String> = failed.iter().filter(|(r, _)| scope.contains(r)).map(|(r, e)| named(r, e)).collect();
+                (!said.is_empty()).then(|| serde_json::json!({ "framework": f, "label": f.label(), "error": said.join("\n") }))
+            })
+            .collect();
         serde_json::json!({ "frameworks": frameworks, "errors": errors })
     }
 
@@ -814,9 +873,9 @@ mod tests {
     fn coverage_is_summed_and_a_files_lines_come_from_its_text_as_it_is() {
         let file = |path: &str, group: &str, covered: Vec<u32>, partial: Vec<u32>, uncovered: Vec<u32>, hash: &str| FileCoverage { path: path.into(), group: group.into(), covered, partial, uncovered, branches_hit: 1, branches: 4, hash: hash.into() };
         let mut kept = CoverageKept::default();
-        kept.frameworks.insert(Framework::Vitest, FrameworkCoverage { at: 5, measured: Vec::new(), files: vec![file("src/a.ts", ".", vec![1, 2, 3], vec![4], vec![5, 6], "h1"), file("lib/b.ts", "lib", vec![1], vec![], vec![], "h2")] });
-        kept.frameworks.insert(Framework::Playwright, FrameworkCoverage { at: 6, measured: Vec::new(), files: vec![file("src/a.ts", ".", vec![5], vec![], vec![], "h1")] });
-        let view = kept.view();
+        kept.frameworks.insert(Framework::Vitest, FrameworkCoverage { at: 5, repos: BTreeMap::new(), measured: Vec::new(), files: vec![file("src/a.ts", ".", vec![1, 2, 3], vec![4], vec![5, 6], "h1"), file("lib/b.ts", "lib", vec![1], vec![], vec![], "h2")] });
+        kept.frameworks.insert(Framework::Playwright, FrameworkCoverage { at: 6, repos: BTreeMap::new(), measured: Vec::new(), files: vec![file("src/a.ts", ".", vec![5], vec![], vec![], "h1")] });
+        let view = kept.view(&[String::new()]);
         let vitest = &view["frameworks"][0];
         assert_eq!((vitest["label"].as_str(), vitest["total"]["lines"].as_u64(), vitest["total"]["linePct"].as_f64()), (Some("Vitest"), Some(7), Some(71.4)));
         assert_eq!((vitest["total"]["branchPct"].as_f64(), vitest["groups"].as_array().unwrap().len()), (Some(25.0), 2));
@@ -859,6 +918,17 @@ mod tests {
             q(&results.to_string_lossy()),
             q(&results.join("coverage.cobertura.xml").to_string_lossy())
         )]);
+        // (A project with neither: the dotnet-coverage tool around its run, which has no coverage option of its own)
+        std::fs::write(shop.join("Shop.Tests/Shop.Tests.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="xunit.v3" /><PackageReference Include="coverlet.collector" /></ItemGroup></Project>"#).unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let dotnet = with_coverage(shop, Framework::Dotnet, Vec::new(), reports.path(), none, &[]);
+        let run = dotnet.last().unwrap();
+        assert!(run.starts_with("& $run @with test --project 'Shop.Tests/Shop.Tests.csproj' ") && run.ends_with(" --output Detailed --report-xunit-trx"), "{run}");
+        let with = &dotnet[dotnet.len() - 2];
+        assert!(with.contains("'-f', 'cobertura', '-o', ") && with.contains("coverage.cobertura.xml', '--', 'dotnet')"), "{with}");
+        assert!(std::fs::read_to_string(reports.path().join("dotnet-coverage.xml")).unwrap().contains(r"Shop\.Tests\.(dll|exe)"));
+        // (A run without coverage is as it always was)
+        assert!(super::super::dotnet::script(shop, None, reports.path(), false, &[])[0].starts_with("& dotnet test --project "));
         let playwright = super::super::js::playwright_script(None, dir);
         assert_eq!(with_coverage(root, Framework::Playwright, playwright.clone(), dir, none, &[]), playwright, "the project collects its own");
     }
@@ -877,22 +947,24 @@ mod tests {
         let installed = Arc::new(AtomicBool::new(false));
         let has = installed.clone();
         played.pwsh(move |mut call| {
-            if call.arg_after("-Command").is_some_and(|c| c.contains("Get-Command cargo-llvm-cov")) {
+            if call.arg_after("-Command").is_some_and(|c| c.contains("Get-Command cargo-llvm-cov") || c.contains("dotnet-coverage")) {
                 call.print(if has.load(Ordering::SeqCst) { "ready\n" } else { "missing\n" });
             }
             0
         });
         let lister = Lister { os: &played, root, env: &[], solutions: &[] };
         assert!(matches!(tool_for(&lister, Framework::Cargo), Tool::Missing { install, .. } if install.contains("cargo install cargo-llvm-cov")));
+        assert!(matches!(tool_for(&lister, Framework::Dotnet), Tool::Missing { install, what } if install == "& dotnet tool install --global dotnet-coverage" && what.starts_with("tests/Shop.Tests/Shop.Tests.csproj references no coverlet.collector.")));
         installed.store(true, Ordering::SeqCst);
         assert_eq!(tool_for(&lister, Framework::Cargo), Tool::Ready);
+        assert_eq!(tool_for(&lister, Framework::Dotnet), Tool::Ready, "dotnet-coverage measures it from outside");
+        installed.store(false, Ordering::SeqCst);
         assert!(matches!(tool_for(&lister, Framework::Vitest), Tool::Missing { install, .. } if install.contains("@vitest/coverage-v8")));
-        assert!(matches!(tool_for(&lister, Framework::Dotnet), Tool::Missing { install, .. } if install == "& dotnet add 'tests/Shop.Tests/Shop.Tests.csproj' package coverlet.collector"));
-        // (Under Microsoft.Testing.Platform coverlet.collector collects nothing: Microsoft's code coverage is named)
+        // (Under Microsoft.Testing.Platform coverlet.collector collects nothing)
         std::fs::write(root.join("tests/Shop.Tests/Shop.Tests.csproj"), r#"<Project><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /><PackageReference Include="coverlet.collector" /></ItemGroup></Project>"#).unwrap();
         assert_eq!(tool_for(&lister, Framework::Dotnet), Tool::Ready);
         std::fs::write(root.join("global.json"), r#"{ "test": { "runner": "Microsoft.Testing.Platform" } }"#).unwrap();
-        assert!(matches!(tool_for(&lister, Framework::Dotnet), Tool::Missing { install, what } if install == "& dotnet add 'tests/Shop.Tests/Shop.Tests.csproj' package Microsoft.Testing.Extensions.CodeCoverage" && what.contains("Microsoft.Testing.Platform")));
+        assert!(matches!(tool_for(&lister, Framework::Dotnet), Tool::Missing { what, .. } if what.contains("Microsoft.Testing.Platform")));
         assert!(matches!(tool_for(&lister, Framework::Playwright), Tool::Unavailable(_)));
         std::fs::write(root.join("playwright.config.ts"), "export default { reporter: [['monocart-reporter', { coverage: {} }]] }\n").unwrap();
         assert_eq!(tool_for(&lister, Framework::Playwright), Tool::Ready);
@@ -931,8 +1003,8 @@ mod tests {
         let shown: Vec<(&str, &str, usize)> = files.iter().map(|f| (f.path.as_str(), f.group.as_str(), f.hit())).collect();
         assert_eq!(shown, vec![("FabricFlac/src/lib.rs", "FabricFlac", 3), ("FabricMp3/src/frame.rs", "FabricMp3", 1), ("src/lib.rs", ".", 1)]);
         let mut kept = CoverageKept::default();
-        kept.frameworks.insert(Framework::Cargo, FrameworkCoverage { at: 1, files, measured: vec![String::from("The root: 3 crates")] });
-        let view = kept.view();
+        kept.frameworks.insert(Framework::Cargo, FrameworkCoverage { at: 1, files, repos: BTreeMap::new(), measured: vec![String::from("The root: 3 crates")] });
+        let view = kept.view(&[String::new()]);
         let total = &view["frameworks"][0]["total"];
         assert_eq!((total["lines"].as_u64(), total["covered"].as_u64(), total["linePct"].as_f64()), (Some(8), Some(5), Some(62.5)));
         assert_eq!(total["branchesMeasured"], false);

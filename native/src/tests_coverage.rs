@@ -29,6 +29,9 @@ pub struct Coverage {
     /// `tests_coverage_tools`'s answer, and whether it was asked for in this project.
     pub tools: Option<Result<Value, String>>,
     pub asked_tools: bool,
+    /// The number of the latest question of them, whose answer is taken, and of the latest `read` taken.
+    pub tools_asked: u64,
+    pub taken: u64,
     /// What an action here said (an install started, a run refused), by its buttons.
     pub note: Option<(String, &'static str)>,
     /// Showing coverage in Files as just switched, until the app's data has it.
@@ -138,7 +141,9 @@ impl TestsPage {
     pub(super) fn ask_tools(&mut self) {
         let Some(project) = self.project.clone() else { return };
         self.coverage.asked_tools = true;
-        self.call("tests_coverage_tools", json!({}), move |r| Incoming::Tools(project, r));
+        self.coverage.tools_asked += 1;
+        let number = self.coverage.tools_asked;
+        self.call("tests_coverage_tools", json!({}), move |r| Incoming::Tools(number, project, r));
     }
 
     /// Turns Run with All Features on or off for the open project's Cargo coverage runs.
@@ -157,6 +162,8 @@ impl TestsPage {
     }
 
     pub(super) fn coverage_ui(&mut self, ui: &mut Ui) {
+        // The repositories and solutions whose coverage shows and runs, as on the Tests tab
+        self.filters_ui(ui);
         // Showing coverage in Files, switched for every project, as Files' bar does
         let mut shown = self.coverage_in_files();
         if crate::widgets::row_checkbox(ui, &mut shown, SHOW_IN_FILES).changed() {
@@ -196,6 +203,13 @@ impl TestsPage {
         if let Some(label) = &running_label {
             crate::widgets::alert(ui, &format!("Running: {label}…"), "info", false);
         }
+        if listed.is_some_and(|l| l["listing"] == true) {
+            ui.weak("Finding the tests…");
+        }
+        if listed.and_then(|l| l["repos"].as_array()).is_some_and(|r| !r.is_empty() && r.iter().all(|r| r["chosen"] != true)) {
+            ui.weak("No repository is ticked: tick one to see its coverage.");
+            return;
+        }
         if frameworks.is_empty() {
             crate::layout::empty_state(ui, "No tests found", "Coverage comes from running a project's tests: Cargo, .NET, Vitest, Playwright, Pester or pytest. This project has none of them.", None);
             return;
@@ -229,7 +243,7 @@ impl TestsPage {
         let accent = crate::widgets::color(ui, if cov.is_some() { "success" } else { "info" });
         crate::widgets::bordered(ui, fabric_ui::Color::TRANSPARENT, accent, |ui| {
             let run = format!("Run {label} with Coverage");
-            let ready = matches!(state.as_str(), "ready" | "unknown");
+            let ready = matches!(state.as_str(), "ready" | "partly" | "unknown");
             let pressed = crate::widgets::action_row(ui, |ui| crate::widgets::strong(ui, label), &[crate::widgets::Action::icon(&run, "play", "primary").enabled(ready && has_tests && !running)]).1;
             if pressed[0].clicked() {
                 self.run_with_coverage(key);
@@ -260,7 +274,7 @@ impl TestsPage {
                     }
                 }
                 None => {
-                    ui.weak(if has_tests { "No coverage yet: Run with Coverage collects it." } else { "No coverage yet. Find the tests on the Tests tab first." });
+                    ui.weak(if state == "missing" { "No coverage yet: install what's missing first." } else if has_tests { "No coverage yet: Run with Coverage collects it." } else { "No coverage yet. Find the tests on the Tests tab first." });
                 }
             }
             if let Some(err) = &error {
@@ -268,7 +282,7 @@ impl TestsPage {
             }
             let why = tool.as_ref().and_then(|t| t["why"].as_str()).unwrap_or_default().to_string();
             match state.as_str() {
-                "missing" => {
+                "missing" | "partly" => {
                     crate::widgets::alert(ui, &why, "warning", false);
                     let install = tool.as_ref().and_then(|t| t["install"].as_str()).unwrap_or_default().to_string();
                     // Check Again at the left, Install (the primary) at the right
