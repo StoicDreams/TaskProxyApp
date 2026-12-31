@@ -79,7 +79,10 @@ fn plan_ui(ui: &mut Ui, plan: &Value) {
         } else if plan["unsaid"] == true {
             ui.wrapped_label("Its command doesn't tell Task Proxy how much of the plan is used. Its own website does.");
         } else if plan["usage"].is_null() {
-            ui.wrapped_label("It's signed in without a plan, such as with an API key, so it has no limits to show.");
+            ui.wrapped_label("It has no plan limits to show, such as when it's signed in with an API key.");
+        }
+        if let Some(at) = plan["usage"]["asOf"].as_i64().and_then(chrono::DateTime::from_timestamp_millis) {
+            ui.wrapped_label(&format!("As read at {}: it couldn't be read again just now.", crate::clock::local(&at).format("%Y-%m-%d %H:%M")));
         }
         for (n, limit) in limits(&plan["usage"]).into_iter().enumerate() {
             ui.push_id(("limit", n), |ui| {
@@ -154,14 +157,14 @@ mod tests {
         h.set_size(vec2(500.0, 900.0)).steps(3);
         assert_eq!(asked.get(), 1);
         usage.borrow_mut().take(Ok(json!({ "plans": [
-            { "names": ["Claude Code", "Work"], "usage": { "plan": "Claude Max", "limits": [{ "name": "5 hours", "used": 2.0, "resets": null }, { "name": "Week", "used": 97.0, "resets": null }] } },
+            { "names": ["Claude Code", "Work"], "usage": { "plan": "Claude Max", "asOf": 1798680000000i64, "limits": [{ "name": "5 hours", "used": 2.0, "resets": null }, { "name": "Week", "used": 97.0, "resets": null }] } },
             { "names": ["GPT"], "error": "not signed in" },
             { "names": ["Copilot"], "unsaid": true },
             { "names": ["Keyed"], "usage": null }
         ] })));
         h.steps(2);
         let text = h.tree().dump();
-        for said in ["Claude Max", "Used by Claude Code, Work", "5 hours: 2% used", "Week: 97% used", "not signed in", "doesn't tell Task Proxy", "signed in without a plan"] {
+        for said in ["Claude Max", "Used by Claude Code, Work", "5 hours: 2% used", "Week: 97% used", "not signed in", "doesn't tell Task Proxy", "no plan limits to show", "couldn't be read again just now"] {
             assert!(text.contains(said), "{said}: {text}");
         }
         assert_eq!(h.get(Role::ProgressIndicator, "Week").value.as_deref(), Some("97%"));

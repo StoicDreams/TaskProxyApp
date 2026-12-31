@@ -80,6 +80,8 @@ enum Incoming {
     Installing(Result<String, String>),
     /// What a framework needs (a TRX report) is being added in Terminals (its terminal), or couldn't be.
     Adding(Result<String, String>),
+    /// The Coverage tab's own tabs were put down the side or along the top, and that was saved (or not).
+    TabsTurned(Result<(), String>),
     /// Showing coverage in Files was switched, and saved (or not).
     CoverageSwitched(Result<(), String>),
     /// Run with All Features was switched, and saved (or not).
@@ -530,6 +532,12 @@ impl TestsPage {
                 Incoming::AllFeaturesSaved(Err(err)) => {
                     self.coverage.all_features = None;
                     self.coverage.note = Some((format!("Run with All Features couldn't be saved: {err}"), "danger"));
+                }
+                Incoming::TabsTurned(result) => {
+                    self.coverage.vertical = None;
+                    if let Err(err) = result {
+                        self.coverage.note = Some((format!("How the tabs are placed couldn't be saved: {err}"), "danger"));
+                    }
                 }
                 Incoming::CoverageSwitched(result) => {
                     self.coverage.switched = None;
@@ -1087,6 +1095,36 @@ mod tests {
         assert_eq!(page.coverage.note, Some((String::from("Run with All Features couldn't be saved: The disk is full."), "danger")));
     }
 
+    /// Projects lists each project's totals, and choosing one shows its files alone, chosen in Files' Project, which
+    /// goes back to all.
+    #[test]
+    fn a_projects_totals_open_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = TestsPage::new(app, Arc::new(|| {}));
+        page.listed = Some(Ok(json!({ "frameworks": [{ "framework": "dotnet", "label": ".NET" }] })));
+        let file = |path: &str, group: &str| json!({ "path": path, "group": group, "covered": 1, "partial": 0, "uncovered": 1, "pct": 50.0 });
+        let group = |name: &str, covered: u64, lines: u64, pct: f64| json!({ "name": name, "files": 1, "lines": lines, "covered": covered, "partial": 0, "uncovered": lines - covered, "linePct": pct, "branches": 0 });
+        page.coverage.read = Some(Ok(json!({ "frameworks": [{ "framework": "dotnet", "label": ".NET", "total": group(".NET", 12, 20, 60.0), "groups": [group("shared/Auth", 10, 10, 100.0), group("shared/Iris", 2, 10, 20.0)], "files": [file("shared/Auth/A.cs", "shared/Auth"), file("shared/Iris/I.cs", "shared/Iris")] }] })));
+        page.coverage.view = 1;
+        let page = Rc::new(std::cell::RefCell::new(page));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().coverage_ui(ui));
+        h.set_size(vec2(900.0, 700.0)).steps(3);
+        let rows: Vec<String> = h.all(Role::Row).into_iter().map(|r| r.label).filter(|l| l.contains("shared/")).collect();
+        assert!(rows.len() == 2 && rows[0].contains("shared/Iris") && rows[0].contains("20.0%") && rows[1].contains("shared/Auth"), "least covered first: {rows:?}");
+        assert!(h.tree().dump().contains(".NET: Lines 60.0%"), "all of them together");
+        let iris = h.all(Role::Row).into_iter().find(|r| r.label.contains("shared/Iris")).unwrap().rect;
+        h.click_at(iris.center());
+        h.steps(3);
+        assert_eq!(page.borrow().coverage.view, 2);
+        let dump = h.tree().dump();
+        assert!(dump.contains("shared/Iris/I.cs") && !dump.contains("shared/Auth/A.cs"), "{dump}");
+        page.borrow_mut().coverage.project = None;
+        h.steps(3);
+        assert!(h.tree().dump().contains("shared/Auth/A.cs"));
+    }
+
     /// The files table's rows are made once for the coverage, search and sort shown, not every frame; again when one
     /// changes.
     #[test]
@@ -1424,6 +1462,19 @@ mod tests {
         crate::ui::settle(&mut h);
         until(&mut h, "kept", &|_| taskproxy::shell_view::project_value(&app, TAB_KEY).is_some_and(|(_, v)| v == "Coverage"));
         h.get(Role::CheckBox, SHOW_IN_FILES);
+        // Its own tabs, along the top until they're put down the side, the one shown kept with the project
+        let place = |h: &Harness, name: &str| h.get(Role::Tab, name).rect;
+        assert!(place(&h, "Files").min.y < place(&h, "Summary").max.y, "along the top");
+        h.click(Role::Button, coverage::VERTICAL);
+        until(&mut h, "down the side", &|h| h.query(Role::Button, coverage::HORIZONTAL).is_some());
+        assert!(place(&h, "Files").min.y >= place(&h, "Summary").max.y);
+        assert!(h.get(Role::CheckBox, SHOW_IN_FILES).rect.min.x >= place(&h, "Files").max.x, "what they show beside them");
+        until(&mut h, "kept so", &|_| taskproxy::shell_view::app_value(&app, coverage::VERTICAL_KEY) == true);
+        h.click(Role::Tab, "Projects");
+        until(&mut h, "Projects kept", &|_| taskproxy::shell_view::project_value(&app, coverage::VIEW_KEY).is_some_and(|(_, v)| v == "Projects"));
+        assert!(h.query(Role::CheckBox, SHOW_IN_FILES).is_none(), "one at a time");
+        h.click(Role::Tab, "Summary");
+        crate::ui::settle(&mut h);
         // Its legend says what Files' colours mean (red read as failing tests, no colour as untested)
         let dump = h.tree().dump();
         for (_, text) in crate::files::LEGEND {

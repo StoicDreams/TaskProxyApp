@@ -27,13 +27,51 @@ pub(crate) struct Limit {
 pub(crate) struct PlanUsage {
     pub plan: String,
     pub limits: Vec<Limit>,
+    /// When it was read (ms), for limits said earlier that its provider couldn't say again just now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<i64>,
 }
 
 /// The latest answers, by the program asked (one sign-in, however many providers run it): each held while it's asked
 /// for, so it's asked for once.
 #[derive(Default)]
 pub struct PlanAnswers(Mutex<HashMap<String, Arc<Kept>>>);
-type Kept = tokio::sync::Mutex<Option<(std::time::Instant, Result<Value, String>)>>;
+type Kept = tokio::sync::Mutex<Answers>;
+
+#[derive(Default)]
+struct Answers {
+    latest: Option<(std::time::Instant, Result<Value, String>)>,
+    /// Claude Code's last answer with limits in it, and when it came (ms).
+    said: Option<(i64, Value)>,
+}
+
+/// Where an answer given again says when it was read.
+const AS_OF: &str = "taskProxyAsOf";
+
+/// Claude Code's `answer`, or, when it has a plan but couldn't get its limits (which it answers now and then, with
+/// `rate_limits` null), the last ones it `said` for that plan that haven't started again since.
+fn claude_said(answer: Value, said: &mut Option<(i64, Value)>, now: i64) -> Result<Value, String> {
+    if answer["rate_limits_available"] == false {
+        *said = None;
+        return Ok(answer);
+    }
+    if !answer["rate_limits"].is_null() {
+        *said = Some((now, answer.clone()));
+        return Ok(answer);
+    }
+    let again = said.as_ref().filter(|(_, last)| last["subscription_type"] == answer["subscription_type"]).and_then(|(at, last)| {
+        let mut last = last.clone();
+        last["rate_limits"].as_object_mut()?.retain(|_, limit| limit["utilization"].is_number() && resets_at(limit).is_none_or(|resets| resets > now));
+        last[AS_OF] = json!(at);
+        of_claude(&last, None).is_some_and(|u| !u.limits.is_empty()).then_some(last)
+    });
+    again.ok_or_else(|| String::from("Claude Code couldn't get the plan's limits just now. Try again in a minute."))
+}
+
+/// When one of Claude's limits starts again (ms).
+fn resets_at(limit: &Value) -> Option<i64> {
+    limit["resets_at"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp_millis())
+}
 
 /// What a command provider's command runs, by its program: one whose plan can be read, one with a plan it says nothing
 /// of, or none.
@@ -74,12 +112,13 @@ async fn answer_of(app: &AppCtx, provider: &StoredProvider, plans: Plans) -> Res
         all.entry(program(&provider.command).0.to_string()).or_default().clone()
     };
     let mut kept = kept.lock().await;
-    if let Some((_, answer)) = kept.as_ref().filter(|(at, _)| at.elapsed() < FRESH) {
+    if let Some((_, answer)) = kept.latest.as_ref().filter(|(at, _)| at.elapsed() < FRESH) {
         return answer.clone();
     }
     let asked = async { if plans == Plans::Claude { claude_code::usage(&provider).await } else { codex(&provider).await } };
     let answer = tokio::time::timeout(WAIT, asked).await.unwrap_or_else(|_| Err(format!("{} didn't say how much of the plan is used.", provider.name)));
-    *kept = Some((std::time::Instant::now(), answer.clone()));
+    let answer = if plans == Plans::Claude { answer.and_then(|a| claude_said(a, &mut kept.said, crate::clock::now().timestamp_millis())) } else { answer };
+    kept.latest = Some((std::time::Instant::now(), answer.clone()));
     answer
 }
 
@@ -204,13 +243,13 @@ fn all_of_codex(answer: &Value) -> Option<PlanUsage> {
         let of = own["limitName"].as_str().or_else(|| own["normalModelSlug"].as_str()).unwrap_or(id);
         limits.extend(codex_limits(own).into_iter().map(|l| Limit { name: format!("{}, {of}", l.name), ..l }));
     }
-    Some(PlanUsage { plan: codex_plan(answer), limits })
+    Some(PlanUsage { plan: codex_plan(answer), limits, as_of: None })
 }
 
 /// The plan's limits `model` counts toward: its own when Codex names some for it, else the plan's.
 fn of_codex(answer: &Value, model: &str) -> Option<PlanUsage> {
     let own = answer["rateLimitsByLimitId"].as_object().into_iter().flatten().map(|(_, l)| l).find(|l| ["normalModelSlug", "limitId", "limitName"].iter().any(|k| l[k].as_str().is_some_and(|m| m.eq_ignore_ascii_case(model))));
-    Some(PlanUsage { plan: codex_plan(answer), limits: codex_limits(own.unwrap_or(&answer["rateLimits"])) })
+    Some(PlanUsage { plan: codex_plan(answer), limits: codex_limits(own.unwrap_or(&answer["rateLimits"])), as_of: None })
 }
 
 /// The plan's limits `model` counts toward: the 5 hours', the week's, and the week's of its own kind of model (with no
@@ -227,12 +266,11 @@ fn of_claude(answer: &Value, model: Option<&str>) -> Option<PlanUsage> {
         .into_iter()
         .filter_map(|(key, name)| {
             let limit = &answer["rate_limits"][key.as_str()];
-            let resets = limit["resets_at"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp_millis());
-            Some(Limit { name, used: limit["utilization"].as_f64()?, resets })
+            Some(Limit { name, used: limit["utilization"].as_f64()?, resets: resets_at(limit) })
         })
         .collect();
     let plan = answer["subscription_type"].as_str().map(|p| format!("Claude {}", titled(p))).unwrap_or_else(|| String::from("Claude"));
-    Some(PlanUsage { plan, limits })
+    Some(PlanUsage { plan, limits, as_of: answer[AS_OF].as_i64() })
 }
 
 #[cfg(test)]
@@ -296,6 +334,41 @@ mod tests {
         let said: Vec<(&str, f64)> = usage["limits"].as_array().unwrap().iter().map(|l| (l["name"].as_str().unwrap(), l["used"].as_f64().unwrap())).collect();
         assert_eq!((usage["plan"].as_str(), said), (Some("Claude Max"), vec![("5 hours", 2.0), ("Week", 97.0), ("Week, Opus", 40.0)]));
         assert_eq!(usage["limits"][0]["resets"], 1798680000000i64);
+    }
+
+    /// Claude Code with a plan whose limits it couldn't get isn't one with no plan: that's an error, or what it last
+    /// said, with when, but for a limit that has started again since.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limits_claude_code_cant_get_now_are_not_no_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        crate::os::play(&app).pwsh(|mut call| {
+            while let Some(line) = call.read_line() {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                let answer = json!({ "subscription_type": "max", "rate_limits_available": true, "rate_limits": null });
+                call.print(&format!("{}\n", json!({ "type": "control_response", "response": { "subtype": "success", "request_id": message["request_id"], "response": answer } })));
+            }
+            0
+        });
+        let id = saved(&app, ProviderKind::Command, &claude_command(true)).await;
+        assert!(ai_plan_usage(&app, &id, "opus").await.unwrap_err().contains("couldn't get the plan's limits"));
+        let plans = ai_plan_usages(&app).await.unwrap();
+        assert!(plans["plans"][0]["error"].is_string() && plans["plans"][0]["usage"].is_null(), "{plans}");
+
+        let now = resets_at(&json!({ "resets_at": "2026-12-31T01:00:00Z" })).unwrap();
+        let limit = |used: u32, at: &str| json!({ "utilization": used, "resets_at": at });
+        let good = json!({ "subscription_type": "max", "rate_limits": { "five_hour": limit(3, "2026-12-31T00:30:00Z"), "seven_day": limit(98, "2026-12-31T23:00:00Z") } });
+        let gone = json!({ "subscription_type": "max", "rate_limits_available": true, "rate_limits": null });
+        let mut said = None;
+        assert_eq!(claude_said(good.clone(), &mut said, now - 9).unwrap(), good);
+        let again = of_claude(&claude_said(gone.clone(), &mut said, now).unwrap(), None).unwrap();
+        assert_eq!((again.limits.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), again.as_of), (vec!["Week"], Some(now - 9)));
+        assert!(claude_said(gone.clone(), &mut said, now + 86_400_000).is_err(), "both have started again");
+        let mut other = gone.clone();
+        other["subscription_type"] = json!("pro");
+        assert!(claude_said(other, &mut said, now).is_err(), "another plan's");
+        assert!(claude_said(json!({ "rate_limits_available": false }), &mut said, now).is_ok());
+        assert!(claude_said(gone, &mut said, now).is_err(), "signed in with no plan since");
     }
 
     /// A provider with no plan has none to show, and none of its commands is run.

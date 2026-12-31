@@ -1,7 +1,8 @@
 //! The Tests page's Coverage tab: each framework's code coverage from its latest run that collected it
-//! (`tests_coverage`), as a card per framework with its lines and branches covered in all and in each project of the
-//! repository, whether its coverage tool is installed (an Install that runs in Terminals when it isn't), and Run with
-//! Coverage; then every file covered in a table to sort and search, a click opening the file in Files at its first
+//! (`tests_coverage`), in tabs of its own, along the top or down the side: Summary, a card per framework with its lines
+//! and branches covered in all, whether its coverage tool is installed (an Install that runs in Terminals when it
+//! isn't), and Run with Coverage; Projects, each project of the repository's totals in a table, a click showing its
+//! files; and Files, every file covered in a table to sort and search, a click opening the file in Files at its first
 //! line not covered. Showing coverage in Files (its line numbers coloured) is switched here and in Files' bar, with a
 //! legend of what the colours mean (red is where a failing test failed, not code no test ran). Each card says what its
 //! run measured (Cargo's crates and features, .NET's projects), and Cargo's can run with all features, kept per project.
@@ -13,17 +14,49 @@ use serde_json::{Value, json};
 
 pub const SHOW_IN_FILES: &str = "Show Coverage in Files";
 pub const SEARCH_FILES: &str = "Search files";
+pub const SEARCH_PROJECTS: &str = "Search projects";
+/// The tabs, and where the one shown is kept with the project.
+pub const VIEWS: [&str; 3] = ["Summary", "Projects", "Files"];
+pub const VIEW_KEY: &str = "_testsCoverageTab";
+/// What puts the tabs down the side, or back along the top, and where that is kept for the app.
+pub const VERTICAL: &str = "Vertical Tabs";
+pub const HORIZONTAL: &str = "Horizontal Tabs";
+pub const VERTICAL_KEY: &str = "app-coverage-tabs-vertical";
+/// The least width the tabs go down the side in: narrower, they stay along the top.
+const SIDE_LEAST: f32 = 600.0;
+const PROJECT: &str = "Project";
+const ALL_PROJECTS: &str = "All Projects";
 pub const CHECK_AGAIN: &str = "Check Again";
 pub const INSTALL: &str = "Install";
 pub const ALL_FEATURES: &str = "Run with All Features";
 use taskproxy::services::test_runner::coverage::ALL_FEATURES_KEY;
 
 /// The files table's columns: id, title, width.
-const COLUMNS: [(&str, &str, f32); 6] = [("file", "File", 280.0), ("framework", "Framework", 90.0), ("covered", "Covered", 80.0), ("partial", "Partial", 70.0), ("uncovered", "Uncovered", 90.0), ("pct", "Lines %", 80.0)];
+const COLUMNS: [(&str, &str, f32); 6] = [("file", "File", 280.0), ("framework", "Framework", 100.0), ("covered", "Covered", 80.0), ("partial", "Partial", 70.0), ("uncovered", "Uncovered", 100.0), ("pct", "Lines %", 80.0)];
+
+/// The projects table's columns: id, title, width.
+const PROJECT_COLUMNS: [(&str, &str, f32); 9] = [("project", "Project", 280.0), ("framework", "Framework", 100.0), ("pct", "Lines %", 80.0), ("lines", "Lines", 80.0), ("covered", "Covered", 80.0), ("partial", "Partial", 70.0), ("uncovered", "Uncovered", 100.0), ("branches", "Branches %", 115.0), ("files", "Files", 70.0)];
+
+/// `columns` for a table as wide as `ui`, the first taking the room the rest leave.
+fn filling(ui: &mut Ui, columns: &'static [(&'static str, &'static str, f32)]) -> Vec<Column<'static>> {
+    let rest: f32 = columns.iter().skip(1).map(|c| c.2).sum();
+    // (Less the scrollbar)
+    let first = (ui.available_width() - rest - 24.0).max(columns[0].2);
+    columns.iter().enumerate().map(|(n, (id, title, width))| Column::new(id, title, if n == 0 { first } else { *width })).collect()
+}
 
 /// The Coverage tab's own state.
-#[derive(Default)]
 pub struct Coverage {
+    /// The tab shown (`VIEWS`), and where it's kept.
+    pub view: usize,
+    kept: crate::kept_tab::KeptTab,
+    /// The tabs down the side as just switched, until the app's data has it.
+    pub vertical: Option<bool>,
+    /// The project whose files alone show in Files: its framework and name.
+    pub project: Option<(String, String)>,
+    projects_search: String,
+    projects_sort: Option<TableSort>,
+    projects_selection: Selection,
     /// `tests_coverage`'s answer, for the project open.
     pub read: Option<Result<Value, String>>,
     /// `tests_coverage_tools`'s answer, and whether it was asked for in this project.
@@ -48,18 +81,49 @@ pub struct Coverage {
     rows: Option<FilesShown>,
 }
 
-/// The files table's rows, and what they were made for: the coverage's `rev`, the search and the sort.
-type FilesShown = (u64, String, Option<TableSort>, std::rc::Rc<Vec<FileRow>>);
+impl Default for Coverage {
+    fn default() -> Self {
+        Coverage {
+            view: 0,
+            kept: crate::kept_tab::KeptTab::new(VIEW_KEY),
+            vertical: None,
+            project: None,
+            projects_search: String::new(),
+            projects_sort: None,
+            projects_selection: Selection::default(),
+            read: None,
+            tools: None,
+            asked_tools: false,
+            tools_asked: 0,
+            taken: 0,
+            note: None,
+            switched: None,
+            all_features: None,
+            search: String::new(),
+            sort: None,
+            selection: Selection::default(),
+            rev: 0,
+            rows: None,
+        }
+    }
+}
+
+/// What the files table's rows were made for: the coverage's `rev`, the search, the sort and the project.
+type FilesFor = (u64, String, Option<TableSort>, Option<(String, String)>);
+type FilesShown = (FilesFor, std::rc::Rc<Vec<FileRow>>);
 
 impl Coverage {
     /// The files table's rows of `read` for the search and sort now, made again only when one of them changed.
     pub(super) fn rows_of(&mut self, read: &Value) -> std::rc::Rc<Vec<FileRow>> {
-        let fresh = self.rows.as_ref().is_some_and(|(rev, search, sort, _)| *rev == self.rev && *search == self.search && *sort == self.sort);
-        if !fresh {
-            let rows = std::rc::Rc::new(file_rows(read, &self.search, self.sort.as_ref()));
-            self.rows = Some((self.rev, self.search.clone(), self.sort.clone(), rows));
+        let asked = (self.rev, self.search.clone(), self.sort.clone(), self.project.clone());
+        if let Some((made_for, rows)) = &self.rows
+            && *made_for == asked
+        {
+            return rows.clone();
         }
-        self.rows.as_ref().map(|r| r.3.clone()).unwrap_or_default()
+        let rows = std::rc::Rc::new(file_rows(read, &self.search, self.sort.as_ref(), self.project.as_ref()));
+        self.rows = Some((asked, rows.clone()));
+        rows
     }
 }
 
@@ -74,6 +138,65 @@ pub struct FileRow {
     pub pct: Option<f64>,
     /// The first line not covered (else partly), from 1.
     pub first_missed: Option<u64>,
+}
+
+/// One row of the projects table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectRow {
+    /// As the coverage names it (`.` the root's own).
+    pub name: String,
+    pub framework: String,
+    pub files: u64,
+    pub lines: u64,
+    pub covered: u64,
+    pub partial: u64,
+    pub uncovered: u64,
+    pub pct: Option<f64>,
+    pub branch_pct: Option<f64>,
+}
+
+/// A project's name as shown.
+fn project_shown(name: &str) -> &str {
+    if name == "." { "The root" } else { name }
+}
+
+/// `rows` in `sort`'s order by `by` (a column's), else by `first`; those alike by `then`.
+fn sorted<T>(rows: &mut [T], sort: Option<&TableSort>, first: &str, by: impl Fn(&T, &T, &str) -> std::cmp::Ordering, then: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    rows.sort_by(|a, b| {
+        let order = by(a, b, sort.map_or(first, |s| s.column.as_str())).then_with(|| then(a, b));
+        if sort.is_some_and(|s| s.direction == SortDirection::Descending) { order.reverse() } else { order }
+    });
+}
+
+/// Every framework's projects in `read` that `search` finds (by name or framework), sorted by `sort`, else least
+/// covered first.
+pub fn project_rows(read: &Value, search: &str, sort: Option<&TableSort>) -> Vec<ProjectRow> {
+    let search = search.trim().to_lowercase();
+    let mut rows = Vec::new();
+    for f in read["frameworks"].as_array().into_iter().flatten() {
+        let framework = f["label"].as_str().unwrap_or_default();
+        for g in f["groups"].as_array().into_iter().flatten() {
+            let n = |k: &str| g[k].as_u64().unwrap_or(0);
+            let name = g["name"].as_str().unwrap_or_default();
+            if search.is_empty() || project_shown(name).to_lowercase().contains(&search) || framework.to_lowercase().contains(&search) {
+                let branch_pct = g["branchPct"].as_f64().filter(|_| n("branches") > 0);
+                rows.push(ProjectRow { name: name.to_string(), framework: framework.to_string(), files: n("files"), lines: n("lines"), covered: n("covered"), partial: n("partial"), uncovered: n("uncovered"), pct: g["linePct"].as_f64(), branch_pct });
+            }
+        }
+    }
+    let by = |a: &ProjectRow, b: &ProjectRow, column: &str| match column {
+        "project" => a.name.cmp(&b.name),
+        "framework" => a.framework.cmp(&b.framework),
+        "files" => a.files.cmp(&b.files),
+        "lines" => a.lines.cmp(&b.lines),
+        "covered" => a.covered.cmp(&b.covered),
+        "partial" => a.partial.cmp(&b.partial),
+        "uncovered" => a.uncovered.cmp(&b.uncovered),
+        "branches" => a.branch_pct.unwrap_or(-1.0).total_cmp(&b.branch_pct.unwrap_or(-1.0)),
+        _ => a.pct.unwrap_or(-1.0).total_cmp(&b.pct.unwrap_or(-1.0)),
+    };
+    sorted(&mut rows, sort, "pct", by, |a, b| a.name.cmp(&b.name));
+    rows
 }
 
 /// `pct` as read: one decimal and a percent sign, or a dash for nothing measured.
@@ -91,9 +214,9 @@ pub fn summary_text(s: &Value) -> String {
     format!("{lines}{partly}{branches}")
 }
 
-/// The files of `read` (`tests_coverage`'s answer) that `search` finds (in their path or framework), sorted by
-/// `sort`, else least covered first.
-pub fn file_rows(read: &Value, search: &str, sort: Option<&TableSort>) -> Vec<FileRow> {
+/// The files of `read` (`tests_coverage`'s answer), or of one `project` in it (its framework and name), that `search`
+/// finds (in their path or framework), sorted by `sort`, else least covered first.
+pub fn file_rows(read: &Value, search: &str, sort: Option<&TableSort>, project: Option<&(String, String)>) -> Vec<FileRow> {
     let search = search.trim().to_lowercase();
     let mut rows: Vec<FileRow> = read["frameworks"]
         .as_array()
@@ -101,7 +224,10 @@ pub fn file_rows(read: &Value, search: &str, sort: Option<&TableSort>) -> Vec<Fi
         .flatten()
         .flat_map(|f| {
             let label = f["label"].as_str().unwrap_or_default().to_string();
-            f["files"].as_array().cloned().unwrap_or_default().into_iter().map(move |file| FileRow {
+            let of = project.cloned();
+            let shown = move |label: &str, file: &Value| of.as_ref().is_none_or(|(framework, name)| framework == label && file["group"].as_str() == Some(name.as_str()));
+            let named = label.clone();
+            f["files"].as_array().into_iter().flatten().filter(move |file| shown(&named, file)).map(move |file| FileRow {
                 path: file["path"].as_str().unwrap_or_default().to_string(),
                 framework: label.clone(),
                 covered: file["covered"].as_u64().unwrap_or(0),
@@ -121,13 +247,7 @@ pub fn file_rows(read: &Value, search: &str, sort: Option<&TableSort>) -> Vec<Fi
         "uncovered" => a.uncovered.cmp(&b.uncovered),
         _ => a.pct.unwrap_or(-1.0).total_cmp(&b.pct.unwrap_or(-1.0)),
     };
-    match sort {
-        Some(sort) => rows.sort_by(|a, b| {
-            let order = by(a, b, &sort.column).then_with(|| a.path.cmp(&b.path));
-            if sort.direction == SortDirection::Descending { order.reverse() } else { order }
-        }),
-        None => rows.sort_by(|a, b| by(a, b, "pct").then_with(|| a.path.cmp(&b.path))),
-    }
+    sorted(&mut rows, sort, "pct", by, |a, b| a.path.cmp(&b.path));
     rows
 }
 
@@ -164,14 +284,6 @@ impl TestsPage {
     pub(super) fn coverage_ui(&mut self, ui: &mut Ui) {
         // The repositories and solutions whose coverage shows and runs, as on the Tests tab
         self.filters_ui(ui);
-        // Showing coverage in Files, switched for every project, as Files' bar does
-        let mut shown = self.coverage_in_files();
-        if crate::widgets::row_checkbox(ui, &mut shown, SHOW_IN_FILES).changed() {
-            self.coverage.switched = Some(shown);
-            self.call("patch_app_data", json!({ "patch": { "set": { crate::files::COVERAGE_KEY: shown } }, "screen": "native-tests" }), |r| Incoming::CoverageSwitched(r.map(|_| ())));
-        }
-        // What the colours in Files mean
-        crate::widgets::small(ui, crate::files::legend_ui);
         if let Some((text, variant)) = self.coverage.note.clone()
             && crate::widgets::alert(ui, &text, variant, true)
         {
@@ -191,8 +303,122 @@ impl TestsPage {
             }
             Some(Ok(read)) => read,
         };
-        self.coverage_read_ui(ui, &read);
+        self.views_ui(ui, &read);
         self.coverage.read = Some(Ok(read));
+    }
+
+    /// The tabs (Summary, Projects, Files) along the top, or down the side with the one shown beside them.
+    fn views_ui(&mut self, ui: &mut Ui, read: &Value) {
+        let chosen = self.coverage.vertical.unwrap_or_else(|| taskproxy::shell_view::app_value(&self.app, VERTICAL_KEY) == true);
+        let width = ui.available_width();
+        let gap = ui.theme().item_spacing.x;
+        if !chosen || width < SIDE_LEAST {
+            // (Too narrow for the side: along the top, with nothing to switch)
+            let actions = if width < SIDE_LEAST { Vec::new() } else { vec![crate::widgets::Action::icon(VERTICAL, "list", "secondary")] };
+            let coverage = &mut self.coverage;
+            let app = &self.app;
+            let pressed = crate::widgets::action_row(ui, |ui| {
+                // (Leaving the button its room on the row)
+                let room = actions.iter().map(|a| a.width(ui) + gap).sum::<f32>();
+                let (at, w) = (ui.cursor(), (ui.available_width() - room).max(1.0));
+                let mut tabs = ui.child_ui(fabric_ui::Rect::from_min_size(at, fabric_ui::vec2(w, 1e4)), fabric_ui::Direction::Vertical);
+                coverage.kept.placed_tabs(&mut tabs, app, &mut coverage.view, &VIEWS, false);
+                let used = tabs.used_rect();
+                ui.allocate(fabric_ui::vec2(used.width(), used.height()));
+            }, &actions).1;
+            if pressed.first().is_some_and(|b| b.clicked()) {
+                self.turn_tabs(true);
+            }
+            ui.add_space(crate::layout::ROW_GAP);
+            self.view_ui(ui, read);
+            return;
+        }
+        let (start, height) = (ui.cursor(), ui.available_height());
+        let mut side = ui.child_ui(fabric_ui::Rect::from_min_size(start, fabric_ui::vec2(width * 0.3, height)), fabric_ui::Direction::Vertical);
+        self.coverage.kept.placed_tabs(&mut side, &self.app, &mut self.coverage.view, &VIEWS, true);
+        let turned = crate::widgets::icon_only_button(&mut side, "arrows-left-right", HORIZONTAL, "secondary").clicked();
+        let tabs = side.used_rect();
+        let left = tabs.max.x + gap * 2.0;
+        let mut shown = ui.child_ui(fabric_ui::Rect::from_min_max(fabric_ui::vec2(left, start.y), fabric_ui::vec2(start.x + width, start.y + height)), fabric_ui::Direction::Vertical);
+        self.view_ui(&mut shown, read);
+        let used = shown.used_rect().union(&tabs);
+        ui.allocate(fabric_ui::vec2(width, used.height()));
+        if turned {
+            self.turn_tabs(false);
+        }
+    }
+
+    /// Puts the tabs down the side, or back along the top, for every project.
+    fn turn_tabs(&mut self, vertical: bool) {
+        self.coverage.vertical = Some(vertical);
+        self.call("patch_app_data", json!({ "patch": { "set": { VERTICAL_KEY: vertical } }, "screen": "native-tests" }), |r| Incoming::TabsTurned(r.map(|_| ())));
+    }
+
+    /// The tab shown.
+    fn view_ui(&mut self, ui: &mut Ui, read: &Value) {
+        match self.coverage.view {
+            1 => self.projects_table(ui, read),
+            2 => self.files_table(ui, read),
+            _ => {
+                let height = ui.available_height().max(ui.theme().row_height * 6.0);
+                ui.scroll_area("tests-coverage-cards", height, |ui| {
+                    self.in_files_ui(ui);
+                    self.coverage_read_ui(ui, read);
+                });
+            }
+        }
+    }
+
+    /// Show Coverage in Files, and what its colours mean.
+    fn in_files_ui(&mut self, ui: &mut Ui) {
+        // Showing coverage in Files, switched for every project, as Files' bar does
+        let mut shown = self.coverage_in_files();
+        if crate::widgets::row_checkbox(ui, &mut shown, SHOW_IN_FILES).changed() {
+            self.coverage.switched = Some(shown);
+            self.call("patch_app_data", json!({ "patch": { "set": { crate::files::COVERAGE_KEY: shown } }, "screen": "native-tests" }), |r| Incoming::CoverageSwitched(r.map(|_| ())));
+        }
+        // What the colours in Files mean
+        crate::widgets::small(ui, crate::files::legend_ui);
+        ui.add_space(crate::layout::ROW_GAP);
+    }
+
+    /// Every project's totals, to sort and search, with each framework's in all above; a click shows its files.
+    fn projects_table(&mut self, ui: &mut Ui, read: &Value) {
+        for f in read["frameworks"].as_array().into_iter().flatten() {
+            ui.wrapped_label(&format!("{}: {}", f["label"].as_str().unwrap_or_default(), summary_text(&f["total"])));
+        }
+        let field = ui.text_edit(&mut self.coverage.projects_search, SEARCH_PROJECTS);
+        ui.access(&field, Role::TextInput, SEARCH_PROJECTS);
+        ui.add_space(crate::layout::ROW_GAP);
+        let rows = project_rows(read, &self.coverage.projects_search, self.coverage.projects_sort.as_ref());
+        if rows.is_empty() {
+            ui.weak(if self.coverage.projects_search.trim().is_empty() { "No project is covered yet. Run with Coverage, in Summary, collects it." } else { "No project matches the search." });
+            return;
+        }
+        let columns = filling(ui, &PROJECT_COLUMNS);
+        let height = ui.available_height().max(ui.theme().row_height * 6.0);
+        let (mut sort, mut selection) = (self.coverage.projects_sort.take(), std::mem::take(&mut self.coverage.projects_selection));
+        let response = ui.table("tests-coverage-projects", ListOptions::new("Projects covered", rows.len()).height(height), &columns, &mut sort, &mut selection, |ui, cell| {
+            let Some(row) = rows.get(cell.row) else { return };
+            let text = match PROJECT_COLUMNS[cell.column].0 {
+                "project" => project_shown(&row.name).to_string(),
+                "framework" => row.framework.clone(),
+                "files" => row.files.to_string(),
+                "lines" => row.lines.to_string(),
+                "covered" => row.covered.to_string(),
+                "partial" => row.partial.to_string(),
+                "uncovered" => row.uncovered.to_string(),
+                "branches" => percent(row.branch_pct),
+                _ => percent(row.pct),
+            };
+            ui.label(&text);
+        });
+        (self.coverage.projects_sort, self.coverage.projects_selection) = (sort, selection);
+        if let Some(row) = response.list.clicked.or(response.list.activated).and_then(|at| rows.get(at)) {
+            self.coverage.project = Some((row.framework.clone(), row.name.clone()));
+            self.coverage.search.clear();
+            self.coverage.kept.choose(&self.app, &VIEWS, &mut self.coverage.view, VIEWS[2]);
+        }
     }
 
     fn coverage_read_ui(&mut self, ui: &mut Ui, read: &Value) {
@@ -222,16 +448,12 @@ impl TestsPage {
             }
             None => Vec::new(),
         };
-        let height = ui.available_height();
-        ui.scroll_area("tests-coverage-cards", (height * 0.45).max(ui.theme().row_height * 6.0), |ui| {
-            for (key, label) in &frameworks {
-                ui.push_id(("coverage-card", key), |ui| self.framework_card(ui, key, label, read, &tools, running));
-            }
-        });
-        self.files_table(ui, read);
+        for (key, label) in &frameworks {
+            ui.push_id(("coverage-card", key), |ui| self.framework_card(ui, key, label, read, &tools, running));
+        }
     }
 
-    /// One framework's card: its summary in all and per project, why its last coverage run gave none, its tool's
+    /// One framework's card: its summary in all, why its last coverage run gave none, its tool's
     /// state with Install, and Run with Coverage at the right.
     fn framework_card(&mut self, ui: &mut Ui, key: &str, label: &str, read: &Value, tools: &[Value], running: bool) {
         // (By reference: a framework's coverage holds every file's)
@@ -264,13 +486,6 @@ impl TestsPage {
                     ui.wrapped_label(&summary_text(&cov["total"]));
                     for measured in cov["measured"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                         crate::widgets::fitted_label(ui, &format!("Measured: {measured}"), true, false);
-                    }
-                    let groups = cov["groups"].as_array().cloned().unwrap_or_default();
-                    if groups.len() > 1 {
-                        for group in &groups {
-                            let name = group["name"].as_str().unwrap_or_default();
-                            ui.wrapped_label(&format!("{name}: {}", summary_text(group)));
-                        }
                     }
                 }
                 None => {
@@ -309,12 +524,28 @@ impl TestsPage {
         let field = ui.text_edit(&mut self.coverage.search, SEARCH_FILES);
         ui.access(&field, Role::TextInput, SEARCH_FILES);
         ui.add_space(crate::layout::ROW_GAP);
+        // One project's files, or every one's
+        let mut projects: Vec<(String, String)> = project_rows(read, "", None).into_iter().map(|p| (p.framework, p.name)).collect();
+        projects.sort_by(|a, b| a.1.cmp(&b.1));
+        // (One no longer covered: every project's)
+        if self.coverage.project.as_ref().is_some_and(|p| !projects.contains(p)) {
+            self.coverage.project = None;
+        }
+        if projects.len() > 1 {
+            let several = projects.iter().any(|p| p.0 != projects[0].0);
+            let named: Vec<String> = std::iter::once(ALL_PROJECTS.to_string()).chain(projects.iter().map(|(f, p)| if several { format!("{} ({f})", project_shown(p)) } else { project_shown(p).to_string() })).collect();
+            let names: Vec<&str> = named.iter().map(String::as_str).collect();
+            let mut at = self.coverage.project.as_ref().and_then(|p| projects.iter().position(|q| q == p)).map_or(0, |i| i + 1);
+            if crate::widgets::select(ui, PROJECT, &mut at, &names).changed() {
+                self.coverage.project = at.checked_sub(1).and_then(|i| projects.get(i).cloned());
+            }
+        }
         let rows = self.coverage.rows_of(read);
         if rows.is_empty() {
             ui.weak(if self.coverage.search.trim().is_empty() { "No file is covered yet." } else { "No file matches the search." });
             return;
         }
-        let columns: Vec<Column> = COLUMNS.iter().map(|(id, title, width)| Column::new(id, title, *width)).collect();
+        let columns = filling(ui, &COLUMNS);
         let height = ui.available_height().max(ui.theme().row_height * 6.0);
         let (mut sort, mut selection) = (self.coverage.sort.take(), std::mem::take(&mut self.coverage.selection));
         let response = ui.table("tests-coverage-files", ListOptions::new("Files covered", rows.len()).height(height), &columns, &mut sort, &mut selection, |ui, cell| {
@@ -355,13 +586,13 @@ mod tests {
     #[test]
     fn coverage_files_sort_and_search_and_summaries_read() {
         let paths = |rows: Vec<FileRow>| rows.into_iter().map(|r| r.path).collect::<Vec<_>>();
-        assert_eq!(paths(file_rows(&read(), "", None)), vec!["src/b.rs", "src/a.rs", "web/c.ts"]);
+        assert_eq!(paths(file_rows(&read(), "", None, None)), vec!["src/b.rs", "src/a.rs", "web/c.ts"]);
         let sort = TableSort { column: String::from("uncovered"), direction: SortDirection::Descending };
-        assert_eq!(paths(file_rows(&read(), "", Some(&sort))), vec!["src/b.rs", "src/a.rs", "web/c.ts"]);
+        assert_eq!(paths(file_rows(&read(), "", Some(&sort), None)), vec!["src/b.rs", "src/a.rs", "web/c.ts"]);
         let sort = TableSort { column: String::from("file"), direction: SortDirection::Descending };
-        assert_eq!(paths(file_rows(&read(), "", Some(&sort))), vec!["web/c.ts", "src/b.rs", "src/a.rs"]);
-        assert_eq!(paths(file_rows(&read(), "VITEST", None)), vec!["web/c.ts"]);
-        assert_eq!(paths(file_rows(&read(), "a.rs", None)), vec!["src/a.rs"]);
+        assert_eq!(paths(file_rows(&read(), "", Some(&sort), None)), vec!["web/c.ts", "src/b.rs", "src/a.rs"]);
+        assert_eq!(paths(file_rows(&read(), "VITEST", None, None)), vec!["web/c.ts"]);
+        assert_eq!(paths(file_rows(&read(), "a.rs", None, None)), vec!["src/a.rs"]);
         let summary = json!({ "lines": 10, "covered": 8, "partial": 1, "uncovered": 1, "linePct": 90.0, "branches": 4, "branchesHit": 3, "branchPct": 75.0 });
         assert_eq!(summary_text(&summary), "Lines 90.0% (9 of 10), 1 partly · Branches 75.0% (3 of 4)");
         assert_eq!(summary_text(&json!({ "lines": 0, "covered": 0, "partial": 0, "linePct": null, "branches": 0 })), "Lines – (0 of 0) · Branches not measured");

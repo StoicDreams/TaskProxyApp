@@ -1958,9 +1958,10 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.find(Role::Button, crate::demo::RUN_WITH_COVERAGE).map(|_| ())
     }, |r| {
         r.click(Role::Button, crate::demo::RUN_WITH_COVERAGE, 2600)?;
-        r.find_starting(Role::Row, "src/discounts.js")?;
         r.move_to(Role::CheckBox, crate::tests_page::SHOW_IN_FILES)?;
         r.wait(900)?;
+        r.click(Role::Tab, "Files", 900)?;
+        r.find_starting(Role::Row, "src/discounts.js")?;
         r.click_starting(Role::Row, "src/cart.js", 2400)
     }),
     ("dependencies", |r| {
@@ -2819,6 +2820,7 @@ mod tests {
         harness.click(Role::Tab, "Coverage");
         until(&mut harness, "ready", &|h| h.query(Role::Button, crate::demo::RUN_WITH_COVERAGE).is_some_and(|b| !b.disabled));
         harness.click(Role::Button, crate::demo::RUN_WITH_COVERAGE);
+        harness.click(Role::Tab, "Files");
         let row = |h: &Harness, start: &str| h.all(Role::Row).into_iter().find(|r| r.label.starts_with(start));
         until(&mut harness, "covered", &|h| row(h, "src/discounts.js").is_some() && row(h, "src/cart.js").is_some());
         assert!(row(&harness, "src/cart.js").unwrap().label.contains("Vitest 4 1 0 100.0%"), "{}", harness.tree().dump());

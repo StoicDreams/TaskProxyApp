@@ -91,8 +91,18 @@ impl KeptTab {
     /// Draws `ui.tabs` for `names`, reading the kept tab back first and keeping the one picked. Returns whether the
     /// tab shown changed (read back or picked).
     pub fn tabs(&mut self, ui: &mut fabric_ui::Ui, app: &AppCtx, at: &mut usize, names: &[&str]) -> bool {
+        self.drawn(ui, app, at, names, |ui, at| ui.tabs(at, names).changed())
+    }
+
+    /// `tabs` along a row, or `vertical`, one to a row, for beside what they show; always by name.
+    pub fn placed_tabs(&mut self, ui: &mut fabric_ui::Ui, app: &AppCtx, at: &mut usize, names: &[&str], vertical: bool) -> bool {
+        let options = fabric_ui::widgets::TabBarOptions { vertical, ..Default::default() };
+        self.drawn(ui, app, at, names, |ui, at| ui.tab_bar("placed", at, names, options).changed)
+    }
+
+    fn drawn(&mut self, ui: &mut fabric_ui::Ui, app: &AppCtx, at: &mut usize, names: &[&str], draw: impl FnOnce(&mut fabric_ui::Ui, &mut usize) -> bool) -> bool {
         let restored = self.restore(app, names, at);
-        let picked = ui.tabs(at, names).changed();
+        let picked = draw(ui, at);
         if let Some(name) = names.get(*at).filter(|_| picked) {
             self.keep(app, name);
         }
