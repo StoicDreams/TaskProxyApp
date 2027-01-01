@@ -228,6 +228,7 @@ pub const PROTECTED: &str = crate::services::page_scripts::PROTECTED;
 pub use crate::services::page_scripts::{ScriptLanguage, script_variables};
 
 /// A PowerShell script translated to Proxy Terminal's language, or each problem with its line.
+pub use crate::services::ai::CLAUDE_SIGNED_OUT;
 pub use crate::services::script_shell::to_proxy;
 
 /// What would run a PowerShell script in the open project, as `RunInfo::shell` names what ran one: "PowerShell",

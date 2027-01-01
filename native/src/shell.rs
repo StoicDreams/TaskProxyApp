@@ -597,6 +597,10 @@ pub struct Shell {
     /// Why a link followed couldn't be opened in the browser, with where it was followed from (and the doc page's
     /// route, for one followed on a doc page), as it lands.
     link_inbox: std::sync::Arc<std::sync::Mutex<Option<(LinkFrom, String, String)>>>,
+    /// The warning that Claude Code's sign-in is about to end.
+    claude_login: crate::claude_login::ClaudeLogin,
+    /// Claude Code's sign-in started from an alert's Sign In: its terminal, or why it couldn't start.
+    sign_in_inbox: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
     /// Why values kept with the project (a tab last shown, folders left open) couldn't be, to say in the alerts.
     kept_failures: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// That failure, said where the link was (Help, a doc page) until closed.
@@ -769,6 +773,8 @@ impl Shell {
             feedback: None,
             feedback_inbox: std::sync::Arc::default(),
             link_inbox: std::sync::Arc::default(),
+            claude_login: crate::claude_login::ClaudeLogin::new(app.clone(), wake.clone()),
+            sign_in_inbox: Default::default(),
             kept_failures: std::sync::Arc::default(),
             link_note_doc: String::new(),
             link_note: None,
@@ -1888,6 +1894,7 @@ impl Shell {
         if let Some(area) = toast_area(page, &self.floating, &corner).filter(|_| !(self.phone && self.start_menu)) {
             ui.show_toasts_in(area, false);
         }
+        self.take_sign_in();
     }
 
     /// The page the shell holds (a pane's), drawn.
@@ -2376,6 +2383,36 @@ impl Shell {
         });
     }
 
+    /// An alert's Sign In, clicked in what was just drawn: Claude Code's sign-in runs in Terminals, which shows it
+    /// once it starts.
+    fn take_sign_in(&mut self) {
+        if let Some(started) = self.sign_in_inbox.lock().ok().and_then(|mut slot| slot.take()) {
+            match started {
+                Ok(terminal) => {
+                    self.claude_login.signing_in();
+                    self.open_screen("terminals", Some(&terminal), None);
+                }
+                Err(err) => self.alert(err, String::from("danger")),
+            }
+        }
+        if !crate::widgets::take_sign_in() {
+            return;
+        }
+        let (app, inbox, wake) = (self.app.clone(), self.sign_in_inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            let (name, command) = crate::ai_presets::claude_sign_in();
+            let args = serde_json::json!({ "terminalId": name, "scriptContent": command, "args": [], "inSeparateWindow": false, "queue": false, "isPageScript": false });
+            let started = match taskproxy::commands::Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "run_script", args).await.map(|_| name.to_string()),
+                Err(err) => Err(err),
+            };
+            if let Ok(mut slot) = inbox.lock() {
+                *slot = Some(started);
+            }
+            wake();
+        });
+    }
+
     /// Takes in a link's failure to open: said in the Feedback dialog's alert, or kept to show in Help or the doc
     /// page it was followed from; where there's no place by the link (an update's notes, the AI Guide), in the alerts.
     fn take_link_failure(&mut self) {
@@ -2730,6 +2767,7 @@ impl Shell {
             None => {}
         }
         drop(inner);
+        self.take_sign_in();
         if self.phone {
             return;
         }
@@ -2910,6 +2948,15 @@ impl Shell {
             }
             self.setup.watch();
             self.dependencies.watch();
+            if let Some(change) = self.claude_login.watch() {
+                // (Whichever project's alerts it's among: it's for them all)
+                for alerts in self.other_alerts.values_mut().map(|(alerts, _)| alerts).chain([&mut self.alerts]) {
+                    alerts.retain(|(text, _)| !crate::claude_login::is_warning(text));
+                }
+                if let crate::claude_login::Change::Warn(text, variant) = change {
+                    self.alert(text, variant.to_string());
+                }
+            }
             // (Through `alert`: newest first, a toast, and the most kept)
             let said: Vec<(String, String)> = self.triggers.alerts.drain(..).chain(self.setup.alerts.drain(..)).chain(self.dependencies.alerts.drain(..)).collect();
             for (text, variant) in said {
@@ -6301,6 +6348,64 @@ mod tests {
             panel.step();
             shell.borrow().favorites.filled("f1").is_some_and(|script| script.contains("$DryRun = $false"))
         });
+    }
+
+    /// Claude Code signed out, as it says itself, is warned of in Alerts with Sign In beside it, and the warning goes
+    /// once it's signed in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_signed_out_claude_code_is_warned_of_in_alerts_until_its_signed_in() {
+        let (app, _dir) = app();
+        let signed_in = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let now = signed_in.clone();
+        taskproxy::shell_view::testing::play_computer(&app).pwsh(move |mut call| {
+            let on = now.load(std::sync::atomic::Ordering::SeqCst);
+            call.print(&serde_json::json!({ "loggedIn": on, "loginExpiresAt": null }).to_string());
+            i32::from(!on)
+        });
+        let settings = serde_json::json!({ "settings": { "providers": [{ "name": "Claude", "kind": "command", "command": "claude -p --model {model}", "models": [{ "id": "opus", "name": "" }] }] } });
+        taskproxy::commands::from_window(&app, "taskproxy", "ai_save_settings", taskproxy::commands::Args::new(settings).unwrap()).await.unwrap();
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let mut bar = Harness::new(move |ui| drawn.borrow_mut().favorites_ui(ui));
+        shell.borrow_mut().claude_login.check_now();
+        tokio_free_wait(|| {
+            bar.step();
+            !shell.borrow().alerts.is_empty()
+        });
+        let drawn = shell.clone();
+        let mut alerts = Harness::new(move |ui| drawn.borrow_mut().alerts_ui(ui));
+        alerts.step();
+        assert!(alerts.query(Role::Button, "Sign In").is_some());
+        signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+        shell.borrow_mut().claude_login.check_now();
+        tokio_free_wait(|| {
+            bar.step();
+            shell.borrow().alerts.is_empty()
+        });
+    }
+
+    /// An error that Claude Code isn't signed in has Sign In beside it, which runs its sign-in and shows it in
+    /// Terminals.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sign_in_beside_a_signed_out_error_runs_the_sign_in_in_terminals() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        page_with_a_script(&app, &root).await;
+        let played = taskproxy::shell_view::testing::play_computer(&app);
+        played.pwsh(|_| 0);
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let mut page = Harness::new(move |ui| {
+            crate::widgets::alert(ui, &format!("{}.", taskproxy::shell_view::CLAUDE_SIGNED_OUT), "danger", true);
+            drawn.borrow_mut().native_page_ui(ui);
+        });
+        page.set_size(vec2(1000.0, 800.0)).step();
+        page.click(Role::Button, "Sign In").step();
+        tokio_free_wait(|| {
+            page.step();
+            shell.borrow().terminals.pending_select.as_ref().is_some_and(|(_, t)| t == "Sign in to Claude Code")
+        });
+        assert!(shell.borrow().alerts.is_empty(), "{:?}", shell.borrow().alerts);
     }
 
     /// A page's script run (a click on its Run) opens Terminals on that run, its terminal and its script, as the web

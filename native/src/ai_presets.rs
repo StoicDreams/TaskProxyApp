@@ -65,6 +65,9 @@ const fn run(text: &'static str, cmd: Cmd, url: Option<&'static str>, name: &'st
     Step { text, cmd, url, name, input: None }
 }
 const PASTE_KEY: Step = say("Paste the key below, then Save. Its models are listed, and you can Test.");
+/// What signs in to Claude Code, and its terminal's name.
+const CLAUDE_SIGN_IN: Cmd = Cmd::Bin("claude auth login");
+const CLAUDE_SIGN_IN_NAME: &str = "Sign in to Claude Code";
 const CHOOSE_MODELS: Step = say("Choose the models you want below, then Save and Test.");
 
 impl Step {
@@ -96,6 +99,11 @@ impl Step {
     }
 }
 
+/// The terminal and command that sign in to Claude Code, as its setup step runs them.
+pub fn claude_sign_in() -> (&'static str, String) {
+    let step = run("", CLAUDE_SIGN_IN, None, CLAUDE_SIGN_IN_NAME);
+    (step.name, step.command(cfg!(windows), None).unwrap_or_default())
+}
 
 pub struct Preset {
     pub key: &'static str,
@@ -126,7 +134,7 @@ const fn keyed(key: &'static str, title: &'static str, name: &'static str, about
 pub const PRESETS: &[Preset] = &[
     base("claude", "subscription", "Claude Code, with a Claude subscription", "Claude Code", "Uses the Claude Pro or Max plan you already have, through Claude Code on this computer. No API key, and nothing extra to pay.", "command", &[
         run("Install Claude Code, the command-line tool your Claude plan works with. Run installs it, on any Linux, macOS, or Windows, and you can watch it in Terminals.", Cmd::Os("bash -c 'curl -fsSL https://claude.ai/install.sh | bash'", "irm https://claude.ai/install.ps1 | iex"), Some("https://code.claude.com/docs/en/setup"), "Install Claude Code"),
-        run("Sign in, and again whenever a draft says Claude Code's sign-in has ended. Run starts Claude Code in Terminals: answer what it asks there, and type /login if it says \"Not logged in\". Sign in with your Claude account in the browser it opens, then type /exit.", Cmd::Bin("claude"), None, "Sign in to Claude Code"),
+        run("Sign in, and again whenever a draft says Claude Code isn't signed in. Run starts the sign-in in Terminals: follow it in the browser it opens.", CLAUDE_SIGN_IN, None, CLAUDE_SIGN_IN_NAME),
         CHOOSE_MODELS,
     ]),
     Preset {

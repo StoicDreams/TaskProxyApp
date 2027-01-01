@@ -924,6 +924,7 @@ commands! {
     Desktop ai_chat_delete => ai_chat::ai_chat_delete(app, a.get("project")?, a.get("chat")?).await;
     Desktop ai_chat_send => ai_chat::ai_chat_send(app, a.get("project")?, a.get("chat")?, a.get("text")?, a.get::<Option<Vec<ai_chat::Attachment>>>("attachments")?.unwrap_or_default()).await;
     Desktop ai_chat_model => ai_chat::ai_chat_model(app, a.get("project")?, a.get("chat")?, a.get("model")?).await;
+    Desktop ai_claude_login => ai::claude_login::ai_claude_login(app).await;
     Desktop ai_plan_usages => ai::plan_usage::ai_plan_usages(app).await;
     Desktop ai_plan_usage => ai::plan_usage::ai_plan_usage(app, &a.get::<String>("provider")?, &a.get::<String>("model")?).await;
     Desktop ai_chat_auto => ai_chat::ai_chat_auto(app, a.get("project")?, a.get("chat")?, a.get("auto")?);

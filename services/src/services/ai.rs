@@ -13,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
 pub(crate) mod claude_code;
+pub(crate) mod claude_login;
 pub(crate) mod converse;
 pub(crate) mod plan_usage;
 
@@ -1924,6 +1925,27 @@ fn claude_code_result(printed: &str) -> Option<Result<(String, Option<String>), 
     Some(Ok((text, ran_as)))
 }
 
+/// How a message that Claude Code isn't signed in starts, for the screens to offer signing in beside it.
+pub const CLAUDE_SIGNED_OUT: &str = "Claude Code isn't signed in";
+
+/// Why Claude Code failed, as it said, in words of Task Proxy's own when it only needs signing in to.
+pub(crate) fn claude_failure(said: &str) -> Option<String> {
+    let lower = said.to_lowercase();
+    ["failed to authenticate", "not logged in", "claude auth login", "run /login", "login expired", "login reached its time limit"]
+        .iter()
+        .any(|sign| lower.contains(sign))
+        .then(|| format!("{CLAUDE_SIGNED_OUT}, or its sign-in has ended. Sign in, then try again."))
+}
+
+/// Why a command provider failed: `said`, kept short, or that Claude Code needs signing in to.
+fn command_failure(provider: &StoredProvider, code: Option<i32>, said: &str) -> String {
+    if claude_code::is_claude_code(&provider.command) && let Some(signed_out) = claude_failure(said) {
+        return signed_out;
+    }
+    let code = code.map(|code| format!(" (exit code {code})")).unwrap_or_default();
+    format!("{} failed{code}: {}", provider.name, error_detail(said))
+}
+
 /// Task Proxy's own checks of the model chosen, made before the provider is asked.
 fn check_model(provider: &StoredProvider, model: &str) -> Result<(), String> {
     if model.trim().is_empty() {
@@ -2083,7 +2105,10 @@ async fn complete(
             let asked = crate::remote::peers::peer_request(&app, &provider.computer, "ai_write", request);
             let reply = tokio::time::timeout(timeout, asked).await;
             cancel.answered = reply.is_ok();
-            let reply = reply.map_err(|_| format!("{} took too long to answer.", provider.name))??;
+            // (Signed out there: signing in on this computer wouldn't help, so it isn't offered)
+            let reply = reply.map_err(|_| format!("{} took too long to answer.", provider.name))?.map_err(|err| {
+                if err.contains(CLAUDE_SIGNED_OUT) { format!("{}: Claude Code there needs signing in to. Sign in on that computer, then try again.", provider.name) } else { err }
+            })?;
             reply.as_str().map(str::to_string).ok_or_else(|| format!("{} answered without any text.", provider.name))?
         }
         ProviderKind::Command => {
@@ -2097,7 +2122,7 @@ async fn complete(
                     provider.ran.set(ran_as);
                     reply
                 }
-                Some(Err(err)) => return Err(format!("{} failed: {}", provider.name, error_detail(&err))),
+                Some(Err(err)) => return Err(command_failure(provider, None, &err)),
                 None => printed,
             }
         }
@@ -2340,20 +2365,15 @@ async fn run_command_capped(
     let stdout = String::from_utf8_lossy(&stdout).to_string();
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
+        // (Claude Code says why in its JSON answer, also when it fails: shown whole, the reason was lost in it,
+        // 2027-01-01)
+        let answered = claude_code_result(&stdout).and_then(Result::err);
+        let detail = match &answered {
+            Some(why) => why.trim(),
+            None if stderr.trim().is_empty() => stdout.trim(),
+            None => stderr.trim(),
         };
-        return Err(format!(
-            "{} failed{}: {}",
-            provider.name,
-            status
-                .code
-                .map(|code| format!(" (exit code {})", code))
-                .unwrap_or_default(),
-            error_detail(detail)
-        ));
+        return Err(command_failure(provider, status.code, detail));
     }
     Ok(stdout)
 }
@@ -4336,6 +4356,24 @@ mod tests {
         assert_eq!(claude_code_result(failed), Some(Err(String::from("Not signed in"))));
         assert_eq!(claude_code_result("A plain reply"), None, "any other command's output is its reply");
         assert_eq!(claude_code_result(r#"{"type":"other"}"#), None);
+    }
+
+    /// Claude Code failing says why as its JSON answer does, not the JSON, and in plain words when it's signed out
+    /// (2027-01-01: the Git Controller showed the JSON whole).
+    #[tokio::test]
+    async fn claude_code_failing_says_why_and_not_its_json() {
+        let says = |result: &'static str| {
+            on_played(command_provider(&claude_command(true)), move |mut call| {
+                call.print(&json!({ "type": "result", "subtype": "success", "is_error": true, "duration_ms": 111, "result": result }).to_string());
+                1
+            })
+        };
+        let (claude, _played, _dir) = says("Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again");
+        let error = run_command(&claude, "opus", "prompt", None).await.unwrap_err();
+        assert!(error.starts_with(CLAUDE_SIGNED_OUT) && !error.contains('{'), "{error}");
+        let (claude, _played, _dir) = says("The model is overloaded");
+        let error = run_command(&claude, "opus", "prompt", None).await.unwrap_err();
+        assert_eq!(error, "Test failed (exit code 1): The model is overloaded");
     }
 
     #[test]

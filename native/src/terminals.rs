@@ -1927,9 +1927,13 @@ impl Terminals {
         // The command it runs as, under a bar with Copy and what runs it (empty with no script shown). A script with no
         // file has no command, so its bar is over the script itself, which Copy copies
         self.code_block_ui(ui, &shell, &command);
-        let rows = ((ui.available_height() / ui.theme().row_height) as usize).clamp(4, 40);
-        // (It has the rest of the pane, which doesn't scroll: a longer script scrolls in its box)
-        let options = fabric_ui::widgets::TextBoxOptions { rows, most: ui.available_height().max(ui.theme().row_height * 4.0), read_only: !editable, ..Default::default() };
+        // (It fills the rest of the pane, which doesn't scroll: a longer script scrolls in its box. At most 40 rows of
+        // it, it left the rest of a tall pane empty, 2027-01-01)
+        let size = ui.theme().text_size;
+        let line = ui.layout_text("M", size, None).size.y.max(1.0);
+        let most = ui.available_height().max(ui.theme().row_height * 4.0);
+        let rows = (((most - 12.0) / line) as usize).max(4);
+        let options = fabric_ui::widgets::TextBoxOptions { rows, most, read_only: !editable, ..Default::default() };
         let edited = crate::widgets::message_box(ui, &mut self.runner.text, None, "Script", options, "");
         if edited.changed() && self.runner.key.as_ref().is_some_and(|k| k.1 == "live") {
             self.live = self.runner.text.clone();
@@ -2972,6 +2976,25 @@ mod tests {
         harness.right_click(Role::Terminal, "Terminal output").step();
         harness.click(Role::MenuItem, "GitHub: New issue").step();
         assert_eq!(terminals.borrow_mut().open_page.take(), Some(page.url("error: it failed")));
+    }
+
+    /// The script's box fills a tall pane, and its button fits it to a short script (2027-01-01: it stopped at 40 rows,
+    /// and the button changed nothing but its tooltip).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_scripts_box_fills_the_pane_and_fits_a_short_script() {
+        let (_terminals, mut panel, _dir) = panel(vec![], 420.0);
+        panel.set_size(fabric_ui::vec2(420.0, 2000.0)).steps(2);
+        if panel.query(Role::Label, "Script Content:").is_none() {
+            panel.click(Role::Button, "Script").steps(2);
+        }
+        let field = |panel: &Harness<'static>| panel.get(Role::MultilineTextInput, "Script").rect;
+        let strip = panel.get(Role::Button, "Terminal").rect;
+        let filled = field(&panel);
+        assert!(filled.max.y > strip.max.y - 40.0, "{filled:?} beside {strip:?}");
+        panel.click(Role::Button, "Fit height to text").steps(2);
+        assert!(field(&panel).height() < 60.0, "{:?}", field(&panel));
+        panel.click(Role::Button, "Fit height to text").steps(2);
+        assert_eq!(field(&panel), filled);
     }
 
     /// A terminal's minimap scrolls it: a click at its top shows the oldest output, one at its bottom the newest.

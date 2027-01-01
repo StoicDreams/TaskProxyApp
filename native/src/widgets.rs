@@ -681,7 +681,31 @@ pub fn quote(ui: &mut Ui, text: &str, variant: &str) {
 
 /// A message in Web UI's colour for `variant` (`info`, `success`, `warning` or `danger`), with its icon, as
 /// `webui-alert` draws one; with a close button when `closable`. Returns whether it was closed.
+/// One saying Claude Code isn't signed in, or soon won't be, has a **Sign In** button beside it, whichever screen says it, which the shell
+/// runs (`take_sign_in`).
 pub fn alert(ui: &mut Ui, text: &str, variant: &str, closable: bool) -> bool {
+    if !text.contains(taskproxy::shell_view::CLAUDE_SIGNED_OUT) && !text.starts_with(crate::claude_login::ENDS) {
+        return alert_box(ui, text, variant, closable);
+    }
+    let (closed, button) = alert_beside(ui, text, variant, closable, &Action::icon("Sign In", "user", "primary"));
+    if button.clicked() {
+        SIGN_IN.set(true);
+    }
+    closed
+}
+
+thread_local! {
+    /// Whether an alert's Sign In was clicked, until the shell drawing it takes it, in the same frame.
+    static SIGN_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an alert's **Sign In** to Claude Code was clicked since this was last asked.
+pub fn take_sign_in() -> bool {
+    SIGN_IN.take()
+}
+
+/// The alert itself (`alert`).
+fn alert_box(ui: &mut Ui, text: &str, variant: &str, closable: bool) -> bool {
     let theme = ui.theme().clone();
     let (bg, ink) = filled(ui, variant).unwrap_or((theme.accent, text_on(theme.accent)));
     let width = ui.available_width();
@@ -734,19 +758,24 @@ pub fn alert(ui: &mut Ui, text: &str, variant: &str, closable: bool) -> bool {
 /// alert takes the room the button leaves (Running… then Stop), so no row is spent on the button alone; the button
 /// goes under it only where the room is too narrow for both. Returns the button's response.
 pub fn alert_with(ui: &mut Ui, text: &str, variant: &str, action: &Action) -> Response {
+    alert_beside(ui, text, variant, false, action).1
+}
+
+/// `alert_with`, closable or not: whether it was closed, and the button's response.
+fn alert_beside(ui: &mut Ui, text: &str, variant: &str, closable: bool, action: &Action) -> (bool, Response) {
     let gap = ui.theme().item_spacing.x;
     let need = action.width(ui);
     let width = ui.available_width();
     // (Too narrow to share a line: the alert, then the button under it at the right, as `action_row` places it)
     if width < need + gap + 160.0 {
-        alert(ui, text, variant, false);
-        return action_row(ui, |_| {}, std::slice::from_ref(action)).1.remove(0);
+        let closed = alert_box(ui, text, variant, closable);
+        return (closed, action_row(ui, |_| {}, std::slice::from_ref(action)).1.remove(0));
     }
     let top = ui.cursor();
-    let used = {
+    let (used, closed) = {
         let mut child = ui.child_ui(Rect::from_min_max(top, vec2(top.x + width - need - gap, top.y + 1e5)), fabric_ui::Direction::Vertical);
-        alert(&mut child, text, variant, false);
-        child.used_rect()
+        let closed = alert_box(&mut child, text, variant, closable);
+        (child.used_rect(), closed)
     };
     let h = button_height(ui);
     let y = (used.center().y - h / 2.0).max(top.y);
@@ -755,7 +784,7 @@ pub fn alert_with(ui: &mut Ui, text: &str, variant: &str, action: &Action) -> Re
         action.ui(&mut child)
     };
     ui.allocate(vec2(width, used.height().max(y + h - top.y)));
-    response
+    (closed, response)
 }
 
 /// A row of a file tree, as the web Files draws one.
@@ -1387,6 +1416,24 @@ mod tests {
         assert!(long.max.x <= 300.0 && long.height() > short.height() * 1.5, "{short:?} {long:?}");
         h.set_size(vec2(900.0, 300.0)).step();
         assert_eq!(h.get(Role::Label, LONG).rect.height(), short.height());
+    }
+
+    /// An alert that Claude Code isn't signed in offers Sign In, wide or narrow, and still closes; any other has none.
+    #[test]
+    fn an_alert_that_claude_code_isnt_signed_in_offers_sign_in() {
+        for width in [700.0, 200.0] {
+            let mut h = Harness::new_state(|ui, closed: &mut bool| *closed |= alert(ui, taskproxy::shell_view::CLAUDE_SIGNED_OUT, "danger", true), false);
+            h.set_size(vec2(width, 300.0)).step();
+            assert!(!take_sign_in());
+            h.click(Role::Button, "Sign In").step();
+            assert!(take_sign_in() && !take_sign_in(), "once");
+            assert!(!*h.state());
+            h.click(Role::Button, "Close").step();
+            assert!(*h.state(), "{width}");
+        }
+        let mut h = Harness::new(|ui| _ = alert(ui, "It failed.", "danger", true));
+        h.step();
+        assert!(h.query(Role::Button, "Sign In").is_none());
     }
 
     /// An alert shown above a field being typed in leaves its focus, so every key goes into it (2026-12-21: only the

@@ -1206,6 +1206,8 @@ impl Git {
         let path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path.replace('\\', "/")).unwrap_or_default();
         let key = busy_key(&path, &repo);
         self.tabs.writing.insert(key.clone());
+        // (Why the last one failed goes as the next starts)
+        self.note = None;
         let request = json!({
             "requestId": request_id("message", &key),
             "integration": "git",

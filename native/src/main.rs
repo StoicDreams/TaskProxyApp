@@ -8,6 +8,7 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod account;
+mod claude_login;
 mod crash_log;
 mod clock;
 mod data_folder;

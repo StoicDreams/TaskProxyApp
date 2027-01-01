@@ -1418,7 +1418,8 @@ async fn claude_reply(app: &AppCtx, chat: &Chat, model: &ChatModel, folder: &Pat
                     ran_as = message["modelUsage"].as_object().and_then(|u| u.iter().max_by_key(|(_, v)| v["outputTokens"].as_u64().unwrap_or(0)).map(|(m, _)| m.clone()));
                 }
                 if message["is_error"] == true && !stopping {
-                    break Err(message["result"].as_str().map(str::to_string).unwrap_or_else(|| String::from("Claude Code failed.")));
+                    let said = message["result"].as_str().unwrap_or("Claude Code failed.");
+                    break Err(super::ai::claude_failure(said).unwrap_or_else(|| said.to_string()));
                 }
                 // (Its answer, when it came with nothing else)
                 let answer = message["result"].as_str().unwrap_or_default().trim();
