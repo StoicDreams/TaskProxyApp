@@ -554,6 +554,8 @@ pub struct Shell {
     help_pill: Option<Rect>,
     /// The project is being closed (it was removed, or the current project cleared).
     closing: bool,
+    /// The open project's folder while `app-current-project` was last seen kept for it.
+    kept_open: Option<String>,
     /// The Tools drawer's Account tab.
     pub account: crate::account::Account,
     /// The Tools drawer's Plugins tab, and its Languages and Themes beside it (`plugins_tab` 1 and 2).
@@ -753,6 +755,7 @@ impl Shell {
             toasts: Vec::new(),
             help_pill: None,
             closing: false,
+            kept_open: None,
             plugins: crate::plugins::Plugins::new(app.clone(), wake.clone()),
             languages: crate::languages::Languages::new(app.clone(), wake.clone()),
             themes: crate::theme_packages::ThemePackages::new(app.clone(), wake.clone()),
@@ -827,6 +830,7 @@ impl Shell {
 
     /// A remote browser's screen opening (`remote_screens`): on the open project's page last shown, else Home.
     pub fn open_remote(&mut self) {
+        self.core.follow_project();
         let page = taskproxy::shell_view::project_page(&self.app).filter(|p| p.starts_with('/')).unwrap_or_else(|| String::from("/"));
         self.go(&page);
     }
@@ -954,7 +958,14 @@ impl Shell {
                 self.alert(note, String::from("info"));
             }
         }
-        if !self.closing && !self.core.busy() && shell_view::app_data_loaded(&self.app) && shell_view::app_value(&self.app, "app-current-project").is_null() && shell_view::open_project(&self.app).is_some() {
+        // (Closed by letting go of `app-current-project`, as the header's Close does. It's also missing for a moment
+        // while another window opens one, before that's kept, so only one it was kept for closes: 2027-01-01)
+        let open = shell_view::open_project_path(&self.app);
+        let kept = !shell_view::app_value(&self.app, "app-current-project").is_null();
+        if kept {
+            self.kept_open = open.clone();
+        }
+        if !self.closing && !kept && !self.core.busy() && shell_view::app_data_loaded(&self.app) && open.is_some() && self.kept_open == open {
             self.closing = true;
             self.flush_for_close();
             self.core.close_project();
@@ -4731,6 +4742,32 @@ mod tests {
         window.click(Role::Button, "Close navigation").steps(2);
         window.click(Role::Button, "Open the start menu").steps(30);
         (window, shell, dir)
+    }
+
+    /// A project another window just opened, before it's kept as the current one, isn't taken for one being closed; one
+    /// kept and then let go of is closed (2027-01-01: this computer's window could close what a phone opened).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_project_another_window_is_opening_isnt_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("repo")).unwrap();
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let call = |name: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, crate::host::WINDOW, name, taskproxy::commands::Args::new(args).unwrap()).await.unwrap() }
+        };
+        call("get_app_data", serde_json::json!({})).await;
+        let mut shell = Shell::new(app.clone(), std::sync::Arc::new(|| {}));
+        shell.tick();
+        call("get_project_data", serde_json::json!({ "project": { "name": "Repo", "path": path } })).await;
+        shell.tick();
+        assert!(!shell.closing);
+        call("patch_app_data", serde_json::json!({ "patch": { "set": { "app-current-project": { "display": "Repo", "value": path } } }, "screen": "test" })).await;
+        shell.tick();
+        assert!(!shell.closing);
+        call("patch_app_data", serde_json::json!({ "patch": { "remove": ["app-current-project"] }, "screen": "test" })).await;
+        shell.tick();
+        assert!(shell.closing);
     }
 
     /// Opening and closing a folder in the start menu moves what's above it smoothly, over 300 ms, and nothing below

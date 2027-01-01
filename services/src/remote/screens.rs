@@ -9,7 +9,7 @@
 //! (`protocol::VERSION`): change them only with it. It sends what's
 //! done with `remote_screen_input`, and asks for each frame with `remote_screen_frame`, which waits for the next
 //! one after the last it had: `{seq, frame, asks}`, the frame as FabricUI's remote frame bytes in base64 (or null
-//! when only `asks` changed), and `asks` the links to open and text to copy there. `remote_screen_close` ends it.
+//! when only `asks` changed; compressed, said by `packed`, when the request's `packed` allows), and `asks` the links to open and text to copy there. `remote_screen_close` ends it.
 //! A screen belongs to the browser that opened it, and one no browser asks a frame of for a minute closes itself.
 
 use super::dispatch::Caller;
@@ -17,6 +17,7 @@ use crate::app::{BoxFuture, BrowserAsk};
 use crate::prelude::*;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use std::io::{Read, Write};
 
 /// A frame for a browser: its number, its bytes when there's anything new to draw, and what the screen asked of the
 /// browser since the frame before.
@@ -223,7 +224,7 @@ pub(crate) fn open(app: &AppCtx, from: &crate::commands::Sender, width: f32, hei
         }
     }
     drop(opening);
-    Ok(serde_json::json!({ "id": id, "frames": runner.frame_version() }))
+    Ok(serde_json::json!({ "id": id, "frames": runner.frame_version(), "ordered": true }))
 }
 
 pub(crate) fn input(app: &AppCtx, from: &crate::commands::Sender, id: u64, input: Value) -> Result<Value, String> {
@@ -231,7 +232,7 @@ pub(crate) fn input(app: &AppCtx, from: &crate::commands::Sender, id: u64, input
     Ok(Value::Null)
 }
 
-pub(crate) async fn frame(app: &AppCtx, from: &crate::commands::Sender, id: u64, since: u64) -> Result<Value, String> {
+pub(crate) async fn frame(app: &AppCtx, from: &crate::commands::Sender, id: u64, since: u64, packed: bool) -> Result<Value, String> {
     let runner = owned(app, caller_of(from)?, id)?;
     let frame = runner.frame(id, since).await?;
     let asks: Vec<Value> = frame
@@ -242,7 +243,43 @@ pub(crate) async fn frame(app: &AppCtx, from: &crate::commands::Sender, id: u64,
             BrowserAsk::CopyText(text) => serde_json::json!({ "copyText": text }),
         })
         .collect();
-    Ok(serde_json::json!({ "seq": frame.seq, "frame": frame.frame.map(|bytes| STANDARD.encode(bytes)), "asks": asks }))
+    let seq = frame.seq;
+    // (Off the runtime's threads: a screen's first frames are many megabytes before they're packed)
+    let (bytes, packed) = tokio::task::spawn_blocking(move || match frame.frame {
+        Some(bytes) if packed && bytes.len() >= PACK_FROM => pack(&bytes).map_or_else(|| (Some(STANDARD.encode(&bytes)), false), |packed| (Some(STANDARD.encode(packed)), true)),
+        other => (other.map(|bytes| STANDARD.encode(bytes)), false),
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(serde_json::json!({ "seq": seq, "frame": bytes, "packed": packed, "asks": asks }))
+}
+
+/// A frame smaller than this goes as it is: packing it would save less than a packet.
+const PACK_FROM: usize = 1024;
+/// The most bytes a packed frame may open to, so one from another computer can't fill this one's memory.
+const MOST_UNPACKED: u64 = 600 * 1024 * 1024;
+
+/// A frame's bytes compressed (zlib's format, which a browser's `DecompressionStream('deflate')` reads). Opening a
+/// phone's start menu sent 17 MB as they were, and nothing new showed there until they had all come (2027-01-01).
+fn pack(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut packer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    packer.write_all(bytes).ok()?;
+    packer.finish().ok()
+}
+
+/// The bytes of the frame in a `remote_screen_frame` answer, unpacked: None when it brought none.
+pub fn frame_bytes(answer: &Value) -> Result<Option<Vec<u8>>, String> {
+    let Some(text) = answer["frame"].as_str() else { return Ok(None) };
+    let bytes = STANDARD.decode(text).map_err(|err| err.to_string())?;
+    if answer["packed"] != Value::Bool(true) {
+        return Ok(Some(bytes));
+    }
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(&bytes[..]).take(MOST_UNPACKED + 1).read_to_end(&mut out).map_err(|err| err.to_string())?;
+    if out.len() as u64 > MOST_UNPACKED {
+        return Err(String::from("it's larger than a screen's frame can be"));
+    }
+    Ok(Some(out))
 }
 
 pub(crate) fn close(app: &AppCtx, from: &crate::commands::Sender, id: u64) -> Result<Value, String> {
@@ -439,6 +476,105 @@ mod tests {
         serve(&app, Arc::new(Counted));
         let caller = approved_caller(&app, "phone").unwrap();
         let opened = open(&app, &crate::commands::Sender::Browser(caller), 800.0, 600.0, 1.0).unwrap();
-        assert_eq!(opened, json!({ "id": 7, "frames": 3 }));
+        assert_eq!(opened, json!({ "id": 7, "frames": 3, "ordered": true }));
+    }
+
+    /// Screens whose every frame is the same bytes, noting the input they're given.
+    struct Same(Vec<u8>, Arc<Mutex<Vec<u64>>>);
+
+    impl Screens for Same {
+        fn open(&self, _app: AppCtx, _size: [f32; 2], _ppp: f32) -> Result<u64, String> {
+            Ok(7)
+        }
+        fn input(&self, _id: u64, input: Value) -> Result<(), String> {
+            self.1.lock().unwrap().push(input["n"].as_u64().unwrap());
+            Ok(())
+        }
+        fn frame(&self, _id: u64, since: u64) -> BoxFuture<'_, Result<ScreenFrame, String>> {
+            Box::pin(async move { Ok(ScreenFrame { seq: since + 1, frame: Some(self.0.clone()), asks: Vec::new() }) })
+        }
+        fn close(&self, _id: u64) {}
+        fn frame_version(&self) -> u8 {
+            3
+        }
+    }
+
+    /// A frame goes compressed to a viewer that reads it so, as it is to one that doesn't, and each comes back whole.
+    #[tokio::test]
+    async fn a_frame_is_compressed_for_a_viewer_that_reads_it_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = approved(dir.path(), super::super::browsers::Level::View);
+        let bytes: Vec<u8> = (0..400_000u32).map(|n| (n / 1000) as u8).collect();
+        serve(&app, Arc::new(Same(bytes.clone(), Arc::default())));
+        let phone = crate::commands::Sender::Browser(approved_caller(&app, "phone").unwrap());
+        open(&app, &phone, 400.0, 700.0, 3.0).unwrap();
+        let packed = frame(&app, &phone, 7, 0, true).await.unwrap();
+        assert_eq!((packed["seq"].clone(), packed["packed"].clone()), (json!(1), json!(true)));
+        assert!(packed["frame"].as_str().unwrap().len() < bytes.len() / 20);
+        assert_eq!(frame_bytes(&packed).unwrap().unwrap(), bytes);
+        let plain = frame(&app, &phone, 7, 0, false).await.unwrap();
+        assert_eq!(plain["packed"], json!(false));
+        assert_eq!(frame_bytes(&plain).unwrap().unwrap(), bytes);
+        assert_eq!(frame_bytes(&json!({ "seq": 1, "frame": null })).unwrap(), None);
+        assert!(frame_bytes(&json!({ "frame": "AAAA", "packed": true })).is_err(), "damaged");
+    }
+
+    /// Input sent without waiting for the answers to what was sent before it still reaches the screen in order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn input_sent_without_waiting_arrives_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = approved(dir.path(), super::super::browsers::Level::View);
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        serve(&app, Arc::new(Same(Vec::new(), taken.clone())));
+        let caller = approved_caller(&app, "phone").unwrap();
+        open(&app, &crate::commands::Sender::Browser(caller.clone()), 400.0, 700.0, 3.0).unwrap();
+        let remote = app.state::<super::super::Remote>();
+        let (id, _outgoing) = remote.open(caller);
+        let receive = |message: Value| super::super::receive(&app, id, serde_json::from_value(message).unwrap());
+        receive(json!({ "hello": { "version": super::super::protocol::VERSION } }));
+        for n in 0..200 {
+            receive(json!({ "id": n, "cmd": "remote_screen_input", "args": { "id": 7, "input": { "n": n } } }));
+        }
+        // (Taken as they came, before `receive` returned)
+        assert_eq!(*taken.lock().unwrap(), (0..200).collect::<Vec<u64>>());
+    }
+
+    /// A remote browser at Work opens another saved project, which every window hears; one that may only look can't,
+    /// and none opens a folder that isn't a saved project (2027-01-01: each was told to open it on the computer first).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_browser_at_work_opens_another_saved_project() {
+        use super::super::browsers::Level;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, browser) = approved(dir.path(), Level::View);
+        let folder = |name: &str| {
+            let path = dir.path().join(name);
+            fs::create_dir_all(&path).unwrap();
+            path.to_string_lossy().replace('\\', "/")
+        };
+        let (one, two, other) = (folder("one"), folder("two"), folder("other"));
+        app.state::<SharedProjects>().lock().unwrap().push(Project::new("One", &one));
+        app.state::<SharedProjects>().lock().unwrap().push(Project::new("Two", &two));
+        let ask = |path: &str| from_window(&browser, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "x", "path": path } })).unwrap());
+        let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hearing = heard.clone();
+        crate::events::listen(&app, move |event, _| {
+            if event == crate::services::projects::PROJECT_SWITCHED {
+                hearing.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert!(ask(&two).await.unwrap_err().contains("Raise it to Work"));
+        assert!(crate::shell_view::open_project_path(&app).is_none());
+        app.state::<super::super::Remote>().store.lock().unwrap().set_level("phone", Level::Work).unwrap();
+        for path in [&one, &two] {
+            assert_eq!(ask(path).await.unwrap()["path"], json!(path));
+            assert_eq!(crate::shell_view::open_project_path(&app).as_ref(), Some(path));
+        }
+        assert_eq!(heard.load(Ordering::SeqCst), 2);
+        assert!(ask(&other).await.unwrap_err().contains("isn't one of this computer's projects"));
+        assert_eq!(crate::shell_view::open_project_path(&app).as_ref(), Some(&two), "left as it was");
+        // The one open is read again at any level, telling nobody
+        app.state::<super::super::Remote>().store.lock().unwrap().set_level("phone", Level::View).unwrap();
+        assert!(ask(&two).await.is_ok());
+        assert_eq!(heard.load(Ordering::SeqCst), 2);
     }
 }

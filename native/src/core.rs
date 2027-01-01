@@ -72,6 +72,9 @@ pub struct Core {
     busy: Arc<std::sync::atomic::AtomicUsize>,
     /// The event listener `start` added, removed when this is dropped (each remote screen makes its own).
     listener: Option<u64>,
+    /// The open project's folder as the shell has it, so one opened or closed by another window is followed. None:
+    /// not looked at yet.
+    shown: Option<Option<String>>,
 }
 
 impl Drop for Core {
@@ -84,15 +87,29 @@ impl Drop for Core {
 
 impl Core {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Core {
-        Core { app, inbox: Arc::default(), wake, changing: Arc::default(), started: false, kept_page: None, busy: Arc::default(), listener: None }
+        Core { app, inbox: Arc::default(), wake, changing: Arc::default(), started: false, kept_page: None, busy: Arc::default(), listener: None, shown: None }
     }
 
     /// What the core did since last asked.
     pub fn take(&mut self) -> Vec<Done> {
-        let done = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
+        let mut done = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         let finished = done.iter().filter(|d| matches!(d, Done::Opened { .. } | Done::Closed | Done::Failed)).count();
         if finished > 0 {
             self.busy.fetch_sub(finished.min(self.busy.load(std::sync::atomic::Ordering::SeqCst)), std::sync::atomic::Ordering::SeqCst);
+        }
+        // Another window opened or closed the project (a remote browser's screen, or this computer's from there): this
+        // one goes with it, as if it had (2027-01-01)
+        if !self.busy() {
+            let open = taskproxy::shell_view::open_project_path(&self.app).filter(|path| !path.is_empty());
+            let followed = self.shown.as_ref().is_some_and(|shown| *shown != open) && finished == 0;
+            if followed {
+                self.kept_page = None;
+                done.push(match &open {
+                    Some(path) => Done::Opened { path: path.clone(), page: moved_page(taskproxy::shell_view::project_page(&self.app).as_deref().unwrap_or("/")).to_string() },
+                    None => Done::Closed,
+                });
+            }
+            self.shown = Some(open);
         }
         done
     }
@@ -126,6 +143,9 @@ impl Core {
                 }
                 return;
             }
+            if event == taskproxy::shell_view::PROJECT_SWITCHED {
+                return wake();
+            }
             if event != "project-files-changed" || !reloads_project(payload) {
                 return;
             }
@@ -134,6 +154,17 @@ impl Core {
                 let _ = Core::run(&app, "reload_project_files", json!({})).await;
                 wake();
             });
+        }));
+    }
+
+    /// A remote browser's screen, which doesn't `start`: it's drawn again when another window opens or closes a project,
+    /// to go with it (`take`).
+    pub fn follow_project(&mut self) {
+        let wake = self.wake.clone();
+        self.listener = Some(taskproxy::events::listen(&self.app, move |event, _| {
+            if event == taskproxy::shell_view::PROJECT_SWITCHED {
+                wake();
+            }
         }));
     }
 
@@ -329,6 +360,47 @@ mod tests {
         })
         .await
         .expect("kept");
+    }
+
+    /// A project another window opens or closes (a remote browser's screen) is followed here, once, and one opened here
+    /// isn't followed back (2027-01-01).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_project_opened_in_another_window_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let paths: Vec<String> = ["one", "two"].iter().map(|name| {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            dir.path().join(name).to_string_lossy().replace('\\', "/")
+        }).collect();
+        let (mut here, mut there) = (Core::new(app.clone(), Arc::new(|| {})), Core::new(app.clone(), Arc::new(|| {})));
+        assert!(here.take().is_empty() && there.take().is_empty());
+        for path in &paths {
+            there.open_project("Repo", path);
+            taken_until(&mut there, |d| matches!(d, Done::Opened { .. })).await;
+            assert_eq!(here.take(), [Done::Opened { path: path.clone(), page: String::from("/") }]);
+            assert!(here.take().is_empty() && there.take().is_empty(), "said once");
+        }
+        there.close_project();
+        taken_until(&mut there, |d| matches!(d, Done::Closed)).await;
+        assert_eq!(here.take(), [Done::Closed]);
+        assert!(here.take().is_empty() && there.take().is_empty());
+    }
+
+    /// A remote browser's screen is drawn again when another window opens or closes a project, and not for other events.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remote_screen_is_woken_when_the_project_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = woken.clone();
+        let mut core = Core::new(app.clone(), Arc::new(move || {
+            counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        core.follow_project();
+        taskproxy::shell_view::testing::send_event(&app, "run-changed", json!({}));
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 0);
+        taskproxy::shell_view::testing::send_event(&app, taskproxy::shell_view::PROJECT_SWITCHED, json!({ "path": null }));
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A project whose data couldn't be saved stays open as it closes, saying why; saved, it closes (2026-12-09: the

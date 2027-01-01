@@ -174,6 +174,21 @@ pub(crate) fn project_id(path: &str) -> String {
     get_hash_code(&path.replace('\\', "/"))
 }
 
+/// Sent to every window when another project opens, or the open one closes (its `path` null), whichever one did it:
+/// there is one open project, and a remote browser's screen and this computer's window both show it.
+pub const PROJECT_SWITCHED: &str = "project-switched";
+
+/// Opens a project, as a window asks: its variables are synced, and every window hears when it's another than before.
+pub(crate) async fn open_project(app: &AppCtx, project: Project) -> Result<ProjectData, String> {
+    let before = crate::shell_view::open_project_path(app);
+    let data = get_project_data(app.clone(), app.state(), project).await?;
+    crate::remote::variable_sync::opened(app);
+    if before.as_deref() != Some(data.path.as_str()) {
+        crate::events::send(app, PROJECT_SWITCHED, serde_json::json!({ "path": data.path }));
+    }
+    Ok(data)
+}
+
 pub(crate) async fn get_project_data(
     app_handle: AppCtx,
     state: &CurrentProject,
@@ -617,6 +632,7 @@ pub(crate) async fn clear_current_project(
         std::mem::replace(&mut *project_state, ProjectData::new())
     };
     if !current.id.is_empty() {
+        crate::events::send(&app_handle, PROJECT_SWITCHED, serde_json::json!({ "path": null }));
         crate::services::lsp::stop_others(&app_handle, "");
         if current.id == open {
             _ = persist_project_data(current, &app_handle).await;

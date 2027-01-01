@@ -1,6 +1,7 @@
 //! What the native app's shell (its nav and header) shows, read from the services' state. The shell changes things
 //! by sending commands (`commands::from_window`) or through the webview, never by changing this state itself.
 
+pub use crate::services::projects::PROJECT_SWITCHED;
 use crate::prelude::*;
 
 /// A saved project, as the project picker lists it.

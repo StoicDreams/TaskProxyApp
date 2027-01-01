@@ -155,7 +155,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -290,7 +290,7 @@ dependencies = [
  "nom 7.1.3",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "time",
 ]
 
@@ -1040,7 +1040,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1686,7 +1686,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -2336,9 +2336,9 @@ dependencies = [
 
 [[package]]
 name = "fabric_ui"
-version = "0.1.111"
+version = "0.1.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6243ad14810ce378274972a19a13eeb0268ac91ff2eb95b965c23667b280701"
+checksum = "d783e7c4e03467d67ea1de4b5bd5c9c889c0035e0b8e3266db107aa542749d68"
 dependencies = [
  "bytemuck",
  "fabric_font",
@@ -2437,7 +2437,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "tokenizers",
 ]
 
@@ -3057,7 +3057,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "windows",
 ]
 
@@ -3218,7 +3218,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "ureq",
  "windows-sys 0.61.2",
 ]
@@ -3838,7 +3838,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "windows-link 0.100.0",
 ]
 
@@ -3915,7 +3915,7 @@ dependencies = [
  "derive_builder",
  "objc2-core-foundation",
  "objc2-io-kit",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "windows",
  "zbus 5.19.3",
 ]
@@ -4427,7 +4427,7 @@ dependencies = [
  "rustls",
  "serde",
  "socket2",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -4458,7 +4458,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "uuid",
 ]
 
@@ -4484,7 +4484,7 @@ dependencies = [
  "once_cell",
  "rustc-hash 1.1.0",
  "spirv",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "unicode-ident",
 ]
 
@@ -5825,9 +5825,9 @@ dependencies = [
 
 [[package]]
 name = "proxsh"
-version = "0.1.15"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb8e1e6ee53af1435aae58b2c253066dede697b6b4425752e731a3ed5661e9f0"
+checksum = "33af34aab6942146f8451f94719914edb01ad189610f788b3e935de3ae89be7c"
 dependencies = [
  "fabric_regex",
 ]
@@ -5927,7 +5927,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "rustls",
  "socket2",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
  "web-time",
@@ -5949,7 +5949,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "tinyvec",
  "tracing",
  "web-time",
@@ -6184,7 +6184,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -6383,7 +6383,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -6643,7 +6643,7 @@ dependencies = [
  "rand 0.9.5",
  "rustc-hash 2.1.5",
  "slab",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -7340,7 +7340,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "taskproxy"
-version = "0.4.60"
+version = "0.4.61"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7358,6 +7358,7 @@ dependencies = [
  "fabric_yaml",
  "fallible-iterator 0.3.0",
  "fastembed",
+ "flate2",
  "futures-util",
  "git2",
  "hex",
@@ -7435,7 +7436,7 @@ dependencies = [
 
 [[package]]
 name = "taskproxy-native"
-version = "0.4.60"
+version = "0.4.61"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
@@ -7477,7 +7478,7 @@ version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f37a6c354fd28fc9e322ed9bd47e3959576dad28c9d58ea1cf888cce1c7ccb36"
 dependencies = [
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "windows",
  "windows-version",
 ]
@@ -7524,11 +7525,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.30"
+version = "2.0.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
+checksum = "57fbff919f794f6ba95147b59dae8081ef492bc1074df2c8b37ce353e448a76c"
 dependencies = [
- "thiserror-impl 2.0.30",
+ "thiserror-impl 2.0.31",
 ]
 
 [[package]]
@@ -7544,9 +7545,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.30"
+version = "2.0.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
+checksum = "297f3dfdf5dc109245ee931890ac18b1c6f7402c64f9d30f011c9130f85afe1e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7588,7 +7589,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-webpki",
  "secrecy",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "tiberius-macros",
  "tokio-rustls",
  "tokio-util",
@@ -7731,7 +7732,7 @@ checksum = "b0f1d01982c7518aad345d974c827a9a5bd9ab941a202cef7029e100c8d44bb4"
 dependencies = [
  "bitcannon",
  "serde_json",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -7752,7 +7753,7 @@ dependencies = [
  "rand 0.10.5",
  "rayon",
  "spm_precompiled",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "unicode-segmentation",
  "unicode_categories",
  "wide",
@@ -8715,7 +8716,7 @@ dependencies = [
  "pulley-interpreter",
  "smallvec",
  "target-lexicon 0.13.6",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "wasmparser 0.261.0",
  "wasmtime-environ",
  "wasmtime-internal-core",
@@ -8810,7 +8811,7 @@ dependencies = [
  "rand 0.10.5",
  "rustix 1.1.7",
  "rustix-linux-procfs",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
  "url",
@@ -9096,7 +9097,7 @@ version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b3a07132775117d6065853d9d1178157b8c90e228de47129d6bce2c7edebedfb"
 dependencies = [
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "windows",
  "windows-core",
 ]
@@ -9161,7 +9162,7 @@ dependencies = [
  "rustc-hash 1.1.0",
  "scopeguard",
  "smallvec",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-linux-android-bsd",
@@ -9250,7 +9251,7 @@ dependencies = [
  "scopeguard",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
@@ -9332,7 +9333,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5180b30f6a119935489574d7967b50a4bd1833985dc447d9f37a7c30c3ec46a"
 dependencies = [
  "bitflags 2.13.4",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "tracing",
  "wasmtime",
  "wasmtime-environ",
@@ -9848,7 +9849,7 @@ dependencies = [
  "log",
  "os_pipe",
  "rustix 1.1.7",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "tree_magic_mini",
  "wayland-backend",
  "wayland-client",
@@ -9895,7 +9896,7 @@ dependencies = [
  "sha2 0.11.3",
  "soup3",
  "tao-macros",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "url",
  "webkit2gtk",
  "webkit2gtk-sys",
@@ -10000,7 +10001,7 @@ dependencies = [
  "nom 7.1.3",
  "oid-registry",
  "rusticata-macros",
- "thiserror 2.0.30",
+ "thiserror 2.0.31",
  "time",
 ]
 

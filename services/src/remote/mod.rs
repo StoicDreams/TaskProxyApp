@@ -472,7 +472,8 @@ pub(crate) fn receive(app: &AppCtx, id: u64, message: BrowserMessage) {
         return;
     };
     let app = app.clone();
-    crate::app::spawn(async move {
+    let in_order = command.cmd == "remote_screen_input";
+    let mut work = Box::pin(async move {
         let result = dispatch::dispatch(
             &app,
             &command.caller,
@@ -484,6 +485,13 @@ pub(crate) fn receive(app: &AppCtx, id: u64, message: BrowserMessage) {
         .await;
         app.state::<Remote>().finish(id, &command, result);
     });
+    // A screen's input runs here and now, so it's taken in the order it was sent without the browser waiting for each
+    // answer: an answer waits behind the frame being sent, and a tap waited with it (2027-01-01). It only hands the
+    // input over, so it's done in one go; if it ever weren't, it goes on as the rest do.
+    if in_order && work.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready() {
+        return;
+    }
+    crate::app::spawn(work);
 }
 
 /// Loads the approved browsers and the log, at startup, and carries on if Remote Connections was on.

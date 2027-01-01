@@ -7,8 +7,6 @@
 //!
 //! It shows only what that computer lets this one do there: its screen runs at the level it gave this computer.
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use fabric_ui::remote::{FrameDecoder, to_web_key};
 use fabric_ui::{FrameOutput, InputEvent, Modifiers, Ui, UiInput, Vec2, vec2};
 use serde_json::{Value, json};
@@ -285,7 +283,7 @@ impl PeerScreen {
             let mut since = 0u64;
             let mut bad_in_a_row = 0u32;
             while !stop.load(Ordering::SeqCst) {
-                let answer = match taskproxy::app::block_on(ask(&app, &peer, "remote_screen_frame", json!({ "id": id, "since": since }))) {
+                let answer = match taskproxy::app::block_on(ask(&app, &peer, "remote_screen_frame", json!({ "id": id, "since": since, "packed": true }))) {
                     Ok(answer) => answer,
                     Err(err) => {
                         if !stop.load(Ordering::SeqCst) {
@@ -318,8 +316,8 @@ impl PeerScreen {
                         asked(format!("The text the other computer copied couldn't be copied here: {err}"));
                     }
                 }
-                let Some(bytes) = answer["frame"].as_str().and_then(|text| STANDARD.decode(text).ok()) else { continue };
-                let drawn = match decoder.decode(&bytes) {
+                let Some(bytes) = taskproxy::remote::screens::frame_bytes(&answer).transpose() else { continue };
+                let drawn = match bytes.and_then(|bytes| decoder.decode(&bytes).map_err(|err| err.to_string())) {
                     Ok(decoded) => {
                         let (points, ppp) = (decoded.state.size, decoded.state.pixels_per_point.max(0.1));
                         frame_pixels(points, ppp).and_then(|px| painter.paint(&decoded.atlas_updates, decoded.output, px, ppp).map(|rgba| Picture { width: px[0], height: px[1], rgba, points }))
@@ -468,6 +466,8 @@ impl PeerScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use fabric_ui::{Context, Harness, Rect};
     use std::cell::RefCell;
     use std::rc::Rc;

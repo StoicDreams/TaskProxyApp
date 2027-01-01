@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy"
-version = "0.4.60"
+version = "0.4.61"
 description = "Stoic Dreams Task Proxy"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",
@@ -44,6 +44,8 @@ base64 = "0.23.1"
 fastembed = { version = "8.0.0", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "onig"] }
 emojis = "0.9"
 git2 = { version = "0.22.0", features = ["https", "ssh", "vendored-libgit2", "vendored-openssl"] }
+# Compresses the frames a remote screen sends
+flate2 = "1"
 libz-sys = { version = "1", features = ["static"] }
 chrono = "0.4"
 ignore = "0.4"

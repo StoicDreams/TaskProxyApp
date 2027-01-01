@@ -188,12 +188,14 @@ commands! {
     View get_env_variables => crate::services::project_env::get_env_variables(app.state());
     View get_project_images => project_icons::get_project_images(app.state(), app.state(), a.get("project")?).await;
     View load_projects => projects::load_projects(app.state(), app.clone()).await;
-    // A browser can't open another project yet: the desktop's window would not know the project changed.
+    // A browser opens another saved project at Work; every window hears it and follows (`PROJECT_SWITCHED`).
     View get_project_data => match from {
-        Sender::Browser(_) => current_project(app, a.get::<Project>("project")?),
-        Sender::Window(_) => projects::get_project_data(app.clone(), app.state(), a.get("project")?).await.inspect(|_| {
-            crate::remote::variable_sync::opened(app);
-        }),
+        Sender::Browser(caller) => {
+            let project = a.get::<Project>("project")?;
+            crate::remote::dispatch::open_saved_project(app, caller, &project).await?;
+            current_project(app, project)
+        }
+        Sender::Window(_) => projects::open_project(app, a.get("project")?).await,
     };
     View reload_project_files => match projects::reload_project_files(app).await {
         Ok(project) if from.is_browser() => Ok(redact_project_data(&project, &global_definitions(app)?)),
@@ -807,7 +809,7 @@ commands! {
     // The app's own screens, run here for the browser and shown there (remote/screens.rs).
     BrowserOnly remote_screen_open => crate::remote::screens::open(app, from, a.get("width")?, a.get("height")?, a.get("pixelsPerPoint")?);
     BrowserOnly remote_screen_input => crate::remote::screens::input(app, from, a.get("id")?, a.get("input")?);
-    BrowserOnly remote_screen_frame => crate::remote::screens::frame(app, from, a.get("id")?, a.get("since")?).await;
+    BrowserOnly remote_screen_frame => crate::remote::screens::frame(app, from, a.get("id")?, a.get("since")?, a.get::<Option<bool>>("packed")?.unwrap_or(false)).await;
     BrowserOnly remote_screen_close => crate::remote::screens::close(app, from, a.get("id")?);
 
     // The desktop's window only.
@@ -820,7 +822,7 @@ commands! {
     Desktop add_projects_multi => projects::add_projects_multi(app.clone(), app.state()).await;
     Desktop convert_all_pages => crate::services::page_format::convert_all_pages(app.state()).await;
     Desktop remove_project => projects::remove_project(app.clone(), app.state(), &a.get::<String>("path")?).await;
-    Desktop clear_current_project => projects::clear_current_project(app.clone(), app.state()).await;
+    Work clear_current_project => projects::clear_current_project(app.clone(), app.state()).await;
     Desktop greet => Ok::<_, String>(projects::greet(&a.get::<String>("name")?));
     // The desktop window says it has sent its changes, as it closes.
     Desktop close_ready => {

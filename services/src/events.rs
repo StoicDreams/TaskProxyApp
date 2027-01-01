@@ -21,6 +21,8 @@ pub(crate) const BROWSER_EVENTS: &[&str] = &[
     // (Redacted: each provider's name and models only, `ai::for_browser`)
     "ai-settings-changed",
     crate::remote::service::CHANGED,
+    // (The project's folder, which View can list)
+    crate::services::projects::PROJECT_SWITCHED,
     crate::services::project_watch::CHANGED,
     // (Paths in the project, which View can list)
     crate::services::project_watch::OPEN_CHANGED,

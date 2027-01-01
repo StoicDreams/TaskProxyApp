@@ -340,7 +340,8 @@ impl Screen {
             (Some(out), true) => self.encoder.encode(out, &mut self.ctx.fonts, self.size, ppp),
             _ => None,
         };
-        self.changed = false;
+        // (One sent may not hold every picture drawn: the next ask gets more of them, or nothing once all have gone)
+        self.changed = frame.is_some();
         // (Said once: not again with a later frame, or this one sent whole again)
         if let Some(out) = &mut self.out {
             out.open_url = None;

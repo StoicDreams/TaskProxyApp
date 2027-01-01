@@ -149,8 +149,22 @@ pub(crate) fn global_definitions(app: &AppCtx) -> Result<Vec<String>, String> {
     Ok(lock(app.state::<SharedAppData>())?.variables.clone())
 }
 
-/// The open project's data, redacted. A browser can't open another project yet: the desktop's window would not
-/// know the project changed.
+/// Opens one of this computer's saved projects for a browser at Work, when it isn't the one open. Never a folder that
+/// isn't a saved project: a browser names it.
+pub(crate) async fn open_saved_project(app: &AppCtx, caller: &Caller, project: &Project) -> Result<(), String> {
+    let same = |path: &str| crate::services::projects::project_id(path) == crate::services::projects::project_id(&project.path);
+    if crate::shell_view::open_project_path(app).is_some_and(|open| same(&open)) {
+        return Ok(());
+    }
+    if caller.level < Level::Work {
+        return Err(String::from("This browser can't open another project. Raise it to Work in Task Proxy's settings on the computer."));
+    }
+    let saved = lock(app.state::<SharedProjects>())?.iter().find(|saved| same(&saved.path)).cloned();
+    let saved = saved.ok_or_else(|| String::from("That folder isn't one of this computer's projects."))?;
+    crate::services::projects::open_project(app, saved).await.map(|_| ())
+}
+
+/// The open project's data, redacted.
 pub(crate) fn current_project(app: &AppCtx, project: Project) -> Result<ProjectData, String> {
     let current = lock(app.state::<CurrentProject>())?.clone();
     if current.id.is_empty() || crate::services::projects::project_id(&project.path) != current.id {
@@ -528,6 +542,8 @@ mod tests {
     /// Commands that never return a variable's value. Page script previews and runs show the masked copy. Plugin
     /// settings never send their secrets. A script's output is what the script printed, as on the desktop.
     const NO_VALUES: &[&str] = &[
+        // Says only that the project closed
+        "clear_current_project",
         // AI settings hold no variable, and a browser gets only each provider's name and models, never a key,
         // address or command. Drafts are written from the project's files.
         "ai_settings",
