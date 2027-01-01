@@ -120,7 +120,7 @@ impl Stat {
             slowest = slowest.max(v);
             n += 1;
         }
-        (n > 0).then(|| Stat { average: sum / n as f64, slowest })
+        (n > 0).then_some(Stat { average: sum / n as f64, slowest })
     }
 }
 

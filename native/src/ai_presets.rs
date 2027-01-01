@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(ollama.steps[1].command(false, Some("it's")).unwrap(), "ollama pull 'it''s'");
         let claude = preset("claude").unwrap();
         assert!(claude.steps[0].command(true, None).unwrap().starts_with("irm "));
-        assert!(claude.steps[1].command(false, None).unwrap().ends_with("\nclaude"));
+        assert!(claude.steps[1].command(false, None).unwrap().ends_with("\nclaude auth login"));
         assert_eq!(claude.steps[0].site_label().unwrap(), "Open the setup guide");
         assert_eq!(preset("openai").unwrap().steps[0].site_label().unwrap(), "Open platform.openai.com");
         let view = json!({ "suggestions": [{ "matches": ["claude"], "name": "Claude", "timeoutSecs": 300, "maxChars": 400000 }], "fallback": { "name": "Other models", "timeoutSecs": 120, "maxChars": 40000 } });
