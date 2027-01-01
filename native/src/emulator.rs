@@ -3,10 +3,11 @@
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape as AnsiCursor, NamedColor, Processor, Rgb};
-use fabric_ui::widgets::{Cell, CellFlags, CursorShape, TermColor, TerminalCursor, TerminalGrid};
+use fabric_ui::widgets::{Cell, CellFlags, CursorShape, TermColor, TerminalCursor, TerminalGrid, TerminalHistory};
 use fabric_ui::{Key, Modifiers};
 use std::sync::{Arc, Mutex};
 
@@ -109,8 +110,8 @@ impl Emulator {
     /// Everything it holds as text, the lines scrolled back to and the screen, for Select All to copy.
     pub fn all_text(&self) -> String {
         let grid = self.term.grid();
-        let start = alacritty_terminal::index::Point::new(grid.topmost_line(), alacritty_terminal::index::Column(0));
-        let end = alacritty_terminal::index::Point::new(grid.bottommost_line(), grid.last_column());
+        let start = Point::new(grid.topmost_line(), Column(0));
+        let end = Point::new(grid.bottommost_line(), grid.last_column());
         self.term.bounds_to_string(start, end).trim_end().to_string()
     }
 
@@ -130,27 +131,6 @@ impl Emulator {
             }
             let row = row as usize;
             let source = &indexed.cell;
-            let mut flags = CellFlags::NONE;
-            for (from, to) in [
-                (Flags::BOLD, CellFlags::BOLD),
-                (Flags::ITALIC, CellFlags::ITALIC),
-                (Flags::UNDERLINE, CellFlags::UNDERLINE),
-                (Flags::DOUBLE_UNDERLINE, CellFlags::DOUBLE_UNDERLINE),
-                (Flags::UNDERCURL, CellFlags::CURLY_UNDERLINE),
-                (Flags::DOTTED_UNDERLINE, CellFlags::UNDERLINE),
-                (Flags::DASHED_UNDERLINE, CellFlags::UNDERLINE),
-                (Flags::STRIKEOUT, CellFlags::STRIKETHROUGH),
-                (Flags::INVERSE, CellFlags::INVERSE),
-                (Flags::DIM, CellFlags::DIM),
-                (Flags::HIDDEN, CellFlags::HIDDEN),
-                (Flags::WIDE_CHAR, CellFlags::WIDE),
-                (Flags::WIDE_CHAR_SPACER, CellFlags::WIDE_SPACER),
-                (Flags::LEADING_WIDE_CHAR_SPACER, CellFlags::WIDE_PAD),
-            ] {
-                if source.flags.contains(from) {
-                    flags |= to;
-                }
-            }
             if source.flags.contains(Flags::WRAPLINE) && col + 1 == self.cols {
                 grid.wrapped[row] = true;
             }
@@ -166,7 +146,7 @@ impl Emulator {
                     extra,
                     fg: color(source.fg),
                     bg: color(source.bg),
-                    flags,
+                    flags: cell_flags(source.flags),
                     link: 0,
                 };
             }
@@ -187,6 +167,58 @@ impl Emulator {
             blinking: false,
         };
     }
+}
+
+/// All the rows it holds, for the terminal's minimap.
+impl TerminalHistory for Emulator {
+    fn rows_above(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    fn scrolled_back(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    fn read_row(&self, row: usize, columns: usize, out: &mut Vec<Cell>) {
+        let grid = self.term.grid();
+        if row >= grid.total_lines() {
+            return;
+        }
+        let line = &grid[Line(row as i32 - grid.history_size() as i32)];
+        out.extend((0..columns.min(grid.columns())).map(|col| {
+            let source = &line[Column(col)];
+            Cell { ch: source.c, fg: color(source.fg), bg: color(source.bg), flags: cell_flags(source.flags), ..Cell::default() }
+        }));
+    }
+}
+
+/// A cell's flags as Fabric UI's.
+fn cell_flags(source: Flags) -> CellFlags {
+    let mut flags = CellFlags::NONE;
+    if source.is_empty() {
+        return flags;
+    }
+    for (from, to) in [
+        (Flags::BOLD, CellFlags::BOLD),
+        (Flags::ITALIC, CellFlags::ITALIC),
+        (Flags::UNDERLINE, CellFlags::UNDERLINE),
+        (Flags::DOUBLE_UNDERLINE, CellFlags::DOUBLE_UNDERLINE),
+        (Flags::UNDERCURL, CellFlags::CURLY_UNDERLINE),
+        (Flags::DOTTED_UNDERLINE, CellFlags::UNDERLINE),
+        (Flags::DASHED_UNDERLINE, CellFlags::UNDERLINE),
+        (Flags::STRIKEOUT, CellFlags::STRIKETHROUGH),
+        (Flags::INVERSE, CellFlags::INVERSE),
+        (Flags::DIM, CellFlags::DIM),
+        (Flags::HIDDEN, CellFlags::HIDDEN),
+        (Flags::WIDE_CHAR, CellFlags::WIDE),
+        (Flags::WIDE_CHAR_SPACER, CellFlags::WIDE_SPACER),
+        (Flags::LEADING_WIDE_CHAR_SPACER, CellFlags::WIDE_PAD),
+    ] {
+        if source.contains(from) {
+            flags |= to;
+        }
+    }
+    flags
 }
 
 /// The 16 ANSI colours, as xterm.js draws them by default, so scripts look as they do in the Tauri app.
@@ -372,6 +404,25 @@ mod tests {
         emulator.to_grid(&mut grid);
         assert_eq!((text(&grid, 0), text(&grid, 1)), ("2".into(), "3".into()));
         assert_eq!(emulator.scroll(-5), -1);
+    }
+
+    /// The minimap reads every row held, the oldest first and the screen's after them, in their colours.
+    #[test]
+    fn its_history_is_every_row_held_the_oldest_first() {
+        let mut emulator = Emulator::new(10, 2);
+        emulator.feed("\x1b[31mone\x1b[0m\r\ntwo\r\nthree\r\nfour");
+        emulator.scroll(1);
+        assert_eq!((emulator.rows_above(), emulator.scrolled_back()), (2, 1));
+        let row = |row: usize, columns: usize| {
+            let mut cells = Vec::new();
+            emulator.read_row(row, columns, &mut cells);
+            cells
+        };
+        let text = |cells: Vec<Cell>| cells.iter().map(|c| c.ch).collect::<String>().trim_end().to_string();
+        assert_eq!((0..4).map(|n| text(row(n, 96))).collect::<Vec<_>>(), ["one", "two", "three", "four"]);
+        assert_eq!(row(0, 96)[0].fg, TermColor::Rgb(0xcd, 0x31, 0x31));
+        assert_eq!(text(row(2, 3)), "thr", "only the columns asked for");
+        assert!(row(4, 96).is_empty(), "none past the last");
     }
 
     /// A cursor scrolled out of sight is hidden whatever its shape (a program's bar or underline cursor drew on the

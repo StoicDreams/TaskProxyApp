@@ -2129,7 +2129,7 @@ impl Terminals {
         if run.id.starts_with("Service: ") {
             mark_errors(&mut self.grid);
         }
-        let response = ui.terminal(&self.grid, &mut self.view);
+        let response = ui.terminal_with_history(&self.grid, &mut self.view, &screen.emulator);
         // The selected text's menu offers the plugins' pages that start from it, such as a new issue from a failed
         // run's lines
         if !self.text_pages.is_empty()
@@ -2972,6 +2972,26 @@ mod tests {
         harness.right_click(Role::Terminal, "Terminal output").step();
         harness.click(Role::MenuItem, "GitHub: New issue").step();
         assert_eq!(terminals.borrow_mut().open_page.take(), Some(page.url("error: it failed")));
+    }
+
+    /// A terminal's minimap scrolls it: a click at its top shows the oldest output, one at its bottom the newest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_click_on_the_minimap_scrolls_the_terminal() {
+        let (terminals, mut harness, _dir) = panel(vec![run("build", false, 0, 1)], 1000.0);
+        terminals.borrow_mut().select(key("build"));
+        let output = (0..500).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\r\n");
+        terminals.borrow_mut().receive(Incoming::Output { key: key("build"), output: Some(json!({ "run": 1, "seq": 1, "data": output })) });
+        harness.steps(2);
+        let shown = harness.get(Role::Terminal, "Terminal output").rect;
+        let first = |terminals: &std::rc::Rc<std::cell::RefCell<Terminals>>| {
+            let terminals = terminals.borrow();
+            terminals.grid.row_text(0, 0, terminals.grid.cols).trim_end().to_string()
+        };
+        harness.click_at(fabric_ui::vec2(shown.max.x + 20.0, shown.min.y + 1.0)).steps(2);
+        assert_eq!(first(&terminals), "line 0");
+        harness.click_at(fabric_ui::vec2(shown.max.x + 20.0, shown.max.y - 1.0)).steps(2);
+        let rows = terminals.borrow().grid.rows;
+        assert_eq!(first(&terminals), format!("line {}", 500 - rows));
     }
 
     /// The script and the terminal one at a time, too narrow for both (the Tools drawer) or with View: the strip at
