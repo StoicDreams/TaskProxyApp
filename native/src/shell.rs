@@ -851,6 +851,7 @@ impl Shell {
             self.close_held();
             return;
         }
+        self.panes.held_before = false;
         // Home: Settings, or the security key and first project before them, drawn natively
         if path == "/" {
             self.native_page = Some(NativePage::Home);

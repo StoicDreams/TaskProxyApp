@@ -1729,7 +1729,6 @@ inotify
 
 inotify-sys
   Licence: ISC
-  By: Hanno Braun <hb@hannobraun.de>
   Source: https://github.com/hannobraun/inotify-sys
   Texts: [257] LICENSE
 

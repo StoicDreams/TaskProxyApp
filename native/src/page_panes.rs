@@ -74,6 +74,8 @@ pub struct PagePanes {
     pub nav_drag: Option<NavDrag>,
     /// The project the panes are for (its folder), restored when it opens.
     project: Option<String>,
+    /// The page held was made for the project open before this one: never kept as one of this project's tabs.
+    pub(super) held_before: bool,
     /// What was last kept with it.
     kept: Option<serde_json::Value>,
     /// Where a drag would go was drawn in the page area's last frame.
@@ -190,6 +192,7 @@ impl Shell {
             return false;
         }
         self.panes.project = open;
+        self.panes.held_before = true;
         self.panes.slots.clear();
         let kept = if crate::remote_screens::is_remote() { None } else { shell_view::project_value(&self.app, PANES_KEY).map(|(_, v)| v) };
         let mut tree = kept.as_ref().and_then(|k| serde_json::from_value::<Node>(k["tree"].clone()).ok()).unwrap_or_default();
@@ -250,10 +253,18 @@ impl Shell {
             let fresh = !self.panes.slots.contains_key(&want);
             let mut slot = self.panes.slots.remove(&want).unwrap_or_else(|| self.new_slot());
             self.swap_held(&mut slot);
-            self.panes.slots.insert(held, slot);
+            // (The page of the project open before, though this one has a tab of the same address: kept as it, a
+            // plugin's page showed that project's repository, 2026-12-31)
+            if std::mem::take(&mut self.panes.held_before) {
+                slot.pages.keep_draft();
+            } else {
+                self.panes.slots.insert(held, slot);
+            }
             if fresh {
                 self.go_here(&want);
             }
+        } else if self.panes.held_before && self.panes.project.is_some() && self.native_page == Some(NativePage::Plugin) {
+            self.go_here(&self.held_route());
         }
         let open: HashSet<String> = self.panes.tree.paths().into_iter().collect();
         self.panes.slots.retain(|route, slot| {
@@ -1018,6 +1029,44 @@ mod tests {
 
     /// A plugin notification's link in Alerts opens its page in a new tab of the focused pane, leaving the split and
     /// the Tools drawer as they are (2026-12-08: following GitHub's Actions link closed both).
+    /// A plugin's page open in one project isn't shown as the next one's tab of the same address, in front or behind
+    /// another (2026-12-31: Actions showed the project before's runs, and its Refresh failed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugins_page_is_made_again_for_the_next_project() {
+        let (app, dir) = app();
+        let open = async |name: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let args = taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": name, "path": root.to_string_lossy().replace('\\', "/") } })).unwrap();
+            taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+        };
+        let (actions, pulls) = ("/plugin/github/actions", "/plugin/github/pulls");
+        for (name, active) in [("behind", pulls), ("front", actions)] {
+            open(name).await;
+            let id = shell_view::open_project(&app).unwrap().id;
+            let tree = Node::Pane { tabs: vec![actions.into(), pulls.into()], active: Some(active.into()) };
+            let args = taskproxy::commands::Args::new(serde_json::json!({ "id": id, "patch": { "set": { PANES_KEY: { "tree": tree, "focus": [] } } }, "screen": "test" })).unwrap();
+            taskproxy::commands::from_window(&app, "taskproxy", "patch_project_data", args).await.unwrap();
+        }
+        for next in ["behind", "front"] {
+            open("first").await;
+            let mut shell = Shell::new(app.clone(), std::sync::Arc::new(|| {}));
+            shell.go(actions);
+            shell.plugin_page.shown = Some(Ok(Rc::new(serde_json::json!({ "type": "text", "text": "the first project's runs" }))));
+            open(next).await;
+            assert!(shell.panes_follow_project());
+            shell.reconcile();
+            shell.go(actions);
+            assert_eq!(shell.held_route(), actions);
+            assert!(shell.plugin_page.shown.is_none(), "{next}: read again for this project");
+            // (Kept as ever from then on)
+            shell.plugin_page.shown = Some(Ok(Rc::new(serde_json::json!({ "type": "text", "text": "its own runs" }))));
+            shell.go(pulls);
+            shell.go(actions);
+            assert!(shell.plugin_page.shown.is_some(), "{next}: kept while another tab shows");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_alerts_link_opens_its_page_in_a_tab_keeping_the_panes_and_tools() {
         let (app, dir) = app();
