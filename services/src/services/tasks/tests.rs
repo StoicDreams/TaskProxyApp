@@ -53,7 +53,7 @@ async fn a_new_item_gets_the_filters_tags_and_the_filter_shows_what_it_should() 
     assert_eq!(names(&linked), vec!["Logs are hard to read", "Color by level"]);
     assert_eq!(linked["items"][0]["solutions"][0]["name"], "Color by level", "a problem's solutions");
     assert_eq!(linked["items"][1]["problems"][0]["name"], "Logs are hard to read", "a solution's problem");
-    assert_eq!(std::fs::read_dir(root.join(DATA_DIR)).unwrap().count(), 5, "one file each");
+    assert_eq!(std::fs::read_dir(root.join(DATA_DIR)).unwrap().count(), 4, "one file each, but for the task, which is private");
 }
 
 /// An item edited while its file changed on disk (a pull) is a conflict showing both, nothing written; saving again
@@ -63,15 +63,15 @@ async fn an_edit_of_a_file_changed_on_disk_comes_back_as_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (app, host, root) = project(dir.path()).await;
     watch(&app);
-    let filter = under_a_solution(&app, "project", "Ours").await;
-    let item = call(&app, "tasks_new", json!({ "kind": "task", "name": "Mine", "filter": filter })).await.unwrap();
+    let filter = under_a_problem(&app, "project", "Ours").await;
+    let item = call(&app, "tasks_new", json!({ "kind": "solution", "name": "Mine", "filter": filter })).await.unwrap();
     let id = item["id"].as_str().unwrap().to_string();
     let base = item["version"].clone();
-    let file = root.join(DATA_DIR).join(format!("task-{id}.md"));
+    let file = root.join(DATA_DIR).join(format!("solution-{id}.md"));
     let theirs = std::fs::read_to_string(&file).unwrap().replace("Mine", "Theirs");
     std::fs::write(&file, &theirs).unwrap();
     // The watcher's event: read again, and the window told.
-    let rel = format!("{DATA_DIR}/task-{id}.md");
+    let rel = format!("{DATA_DIR}/solution-{id}.md");
     crate::events::send(&app, crate::services::project_watch::CHANGED, json!({ "root": root.to_string_lossy().replace('\\', "/"), "files": [rel] }));
     assert_eq!(call(&app, "tasks_get", json!({ "id": id })).await.unwrap()["name"], "Theirs");
     assert!(host.events.lock().unwrap().iter().any(|(event, payload, _)| event == CHANGED && payload["changed"][0] == id.as_str()));
@@ -145,6 +145,46 @@ async fn the_computers_items_are_kept_apart_and_encrypted() {
     assert_eq!(all["computer"]["items"][2]["name"], "Renew the domain");
 }
 
+/// A project's task is private: it's read back, listed with every project's, and is in no file of the project. One
+/// that's a file there from before is counted until the person makes the project's tasks private.
+#[tokio::test]
+async fn a_projects_tasks_are_private_and_its_older_files_are_made_so_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _, root) = project(dir.path()).await;
+    let filter = under_a_solution(&app, "project", "Home").await;
+    call(&app, "tasks_new", json!({ "kind": "task", "name": "Water the plants", "filter": filter })).await.unwrap();
+    let in_files = |text: &str| std::fs::read_dir(root.join(DATA_DIR)).unwrap().any(|e| std::fs::read_to_string(e.unwrap().path()).unwrap().contains(text));
+    assert!(!in_files("Water the plants"));
+    let file = root.join(DATA_DIR).join("task-abcdefghjk.md");
+    std::fs::write(&file, "---\nid: \"abcdefghjk\"\ntype: \"task\"\nname: \"Feed the cat\"\ntags: [\"solution:work-on-home\"]\norder: \"zz\"\n---\n").unwrap();
+    let all = call(&app, "tasks_all_projects", json!({ "filter": { "kinds": ["task"] } })).await.unwrap();
+    assert!(all["projects"].as_array().unwrap().is_empty() || names(&all["projects"][0]).contains(&String::from("Water the plants")), "{all}");
+    assert_eq!(call(&app, "tasks_list", json!({})).await.unwrap()["inFolder"], 1);
+    assert_eq!(call(&app, "tasks_make_private", json!({})).await.unwrap()["moved"], 1);
+    assert!(!file.exists());
+    let listed = call(&app, "tasks_list", json!({ "filter": { "kinds": ["task"] } })).await.unwrap();
+    assert_eq!((names(&listed), &listed["inFolder"]), (vec![String::from("Water the plants"), String::from("Feed the cat")], &json!(0)));
+}
+
+/// A project opened where its folder was moved to is offered the private tasks it had, and takes them.
+#[tokio::test]
+async fn a_moved_project_is_offered_the_tasks_it_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _, root) = project(dir.path()).await;
+    let filter = under_a_solution(&app, "project", "Home").await;
+    call(&app, "tasks_new", json!({ "kind": "task", "name": "Water the plants", "filter": filter })).await.unwrap();
+    let before = root.to_string_lossy().replace('\\', "/");
+    let moved = dir.path().join("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    call(&app, "get_project_data", json!({ "project": { "name": "Moved", "path": moved.to_string_lossy().replace('\\', "/") } })).await.unwrap();
+    let listed = call(&app, "tasks_list", json!({})).await.unwrap();
+    assert_eq!(listed["elsewhere"], json!([{ "path": before, "tasks": 1 }]));
+    assert!(call(&app, "tasks_take", json!({ "from": "/somewhere/else" })).await.is_err());
+    assert_eq!(call(&app, "tasks_take", json!({ "from": before })).await.unwrap()["moved"], 1);
+    let listed = call(&app, "tasks_list", json!({ "filter": { "kinds": ["task"] } })).await.unwrap();
+    assert_eq!((names(&listed), &listed["elsewhere"]), (vec![String::from("Water the plants")], &json!([])));
+}
+
 /// A View browser reads items but can't change them; a Work browser changes them but can't set one Done.
 #[tokio::test]
 async fn browsers_read_at_view_change_at_work_and_never_set_done() {
@@ -153,7 +193,7 @@ async fn browsers_read_at_view_change_at_work_and_never_set_done() {
     for name in ["tasks_list", "tasks_get", "tasks_quick_tags", "tasks_story_preview", "tasks_stories", "tasks_all_projects"] {
         assert_eq!(allowed(Level::View, name), Ok(Level::View), "{name}");
     }
-    for name in ["tasks_save", "tasks_new", "tasks_choose_solution", "tasks_delete", "tasks_move", "tasks_tag", "tasks_set_quick_tags", "tasks_publish", "tasks_import_preview", "tasks_import"] {
+    for name in ["tasks_save", "tasks_new", "tasks_choose_solution", "tasks_delete", "tasks_move", "tasks_tag", "tasks_set_quick_tags", "tasks_publish", "tasks_make_private", "tasks_take", "tasks_import_preview", "tasks_import"] {
         assert!(allowed(Level::View, name).is_err(), "{name}");
         assert_eq!(allowed(Level::Work, name), Ok(Level::Work), "{name}");
     }

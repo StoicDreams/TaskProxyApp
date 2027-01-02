@@ -36,7 +36,7 @@ pub(crate) const HOW_IT_WORKS: &str = "1. **Define the problem.** A problem is a
 2. **Propose solutions.** Add each idea as a solution to the problem. Research them, compare them, and prototype them if that helps, then choose the one to build. Choosing it cancels the others.
 3. **Track the work in tasks.** Whoever works on the chosen solution adds tasks for what they're doing, and keeps them up to date as the work goes.
 
-In a project shared by several people, anyone can add and update problems and solutions. Tasks belong to the person doing the work: only they add and update them. A task records work someone is doing; it isn't a way to assign work to someone.";
+In a project shared by several people, anyone can add and update problems and solutions. Tasks belong to the person doing the work: only they see, add and update them. A task records work someone is doing; it isn't a way to assign work to someone.";
 
 /// The scopes, as the switch names them, and as kept and sent.
 pub const SCOPES: [(&str, &str); 3] = [("This Project", "project"), ("This Computer", "computer"), ("Every Project", "all")];
@@ -178,6 +178,8 @@ pub(crate) enum Incoming {
     Listed(u64, Result<Value, String>),
     /// Every project's items, for the ask it answers (numbered as `Listed`'s).
     All(u64, Result<Value, String>),
+    /// The plugins syncing the project, and how each goes.
+    Syncs(Result<Value, String>),
     /// An item read, for the ask it answers, and its id.
     Item(u64, String, Result<Value, String>),
     Stories(u64, Result<Value, String>),
@@ -250,9 +252,16 @@ pub struct TasksPage {
     pub stories: Option<Result<Rc<Value>, String>>,
     pub story_chosen: Option<String>,
     pub sync: Option<Result<Value, String>>,
+    /// The plugins syncing the project, as last read, and whether to read them again.
+    syncs: Vec<Value>,
+    syncs_stale: Arc<AtomicBool>,
+    /// A plugin's page to open.
+    pub open_page: Option<String>,
     pub note: Option<(String, &'static str)>,
     pub dialog: Option<dialogs::Dialog>,
     confirm_delete: Option<String>,
+    /// Make Tasks Private asked about: how many tasks.
+    confirm_private: Option<u64>,
     /// Another item or scope asked for while the item chosen has changes that aren't saved: asked first.
     pub leave: Option<Leave>,
     saving: bool,
@@ -274,11 +283,15 @@ impl Drop for TasksPage {
 impl TasksPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> TasksPage {
         let stale = Arc::new(AtomicBool::new(false));
+        let syncs_stale = Arc::new(AtomicBool::new(true));
         let listener = {
-            let (stale, wake) = (stale.clone(), wake.clone());
+            let (stale, syncs_stale, wake) = (stale.clone(), syncs_stale.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, _| {
                 if event == taskproxy::services::tasks::CHANGED || event == "sync-changed" {
                     stale.store(true, Ordering::SeqCst);
+                    wake();
+                } else if event == taskproxy::plugins::sync::CHANGED || event == "plugins-changed" {
+                    syncs_stale.store(true, Ordering::SeqCst);
                     wake();
                 }
             })
@@ -317,9 +330,13 @@ impl TasksPage {
             stories: None,
             story_chosen: None,
             sync: None,
+            syncs: Vec::new(),
+            syncs_stale,
+            open_page: None,
             note: None,
             dialog: None,
             confirm_delete: None,
+            confirm_private: None,
             leave: None,
             saving: false,
             ticking: None,
@@ -380,6 +397,9 @@ impl TasksPage {
         self.dialog = None;
         // (A Delete asked about in the project before is that one's: Yes here would delete this one's with its id)
         self.confirm_delete = None;
+        self.confirm_private = None;
+        self.syncs.clear();
+        self.syncs_stale.store(true, Ordering::SeqCst);
         self.leave = None;
         // (Its alert was the project before's: alerts stay with the project they're for)
         self.note = None;
@@ -428,6 +448,9 @@ impl TasksPage {
                 self.stories_asked = Some(key);
                 self.call("tasks_stories", json!({ "scope": self.scope_name(), "search": self.story_search.trim() }), move |r| Incoming::Stories(number, r));
             }
+        }
+        if self.project.is_some() && self.syncs_stale.swap(false, Ordering::SeqCst) {
+            self.call("plugin_syncs", json!({}), Incoming::Syncs);
         }
         if self.scope == 1 && self.sync.is_none() && !crate::remote_screens::is_remote() {
             self.sync = Some(Ok(Value::Null));
@@ -610,6 +633,7 @@ impl TasksPage {
                     Err(err) => self.note = Some((err, "danger")),
                 },
                 Incoming::Sync(result) => self.sync = Some(result),
+                Incoming::Syncs(result) => self.syncs = result.ok().and_then(|list| list.as_array().cloned()).unwrap_or_default(),
                 Incoming::Kept => {}
                 Incoming::Dialog(reply) => {
                     if let Some(dialog) = self.dialog.as_mut() {
@@ -681,6 +705,9 @@ impl TasksPage {
         }
         if self.scope == 1 && !crate::remote_screens::is_remote() {
             self.sync_ui(ui);
+        }
+        if self.scope == 0 {
+            self.syncs_ui(ui);
         }
         if self.tab == 1 && !self.every_project() {
             self.stories_ui(ui);
@@ -755,6 +782,68 @@ impl TasksPage {
                 }
             }
         });
+    }
+
+    /// How each plugin that syncs the project goes: what it last said, its page about it, and Sync Now.
+    fn syncs_ui(&mut self, ui: &mut Ui) {
+        for sync in self.syncs.clone() {
+            let text = |name: &str| sync[name].as_str().unwrap_or_default();
+            let (id, name, running) = (text("id").to_string(), text("name"), sync["running"] == true);
+            let (label, variant) = match text("state") {
+                _ if running => ("Syncing…", "info"),
+                "synced" => ("In Sync", "success"),
+                "paused" => ("Paused", "warning"),
+                "setup" => ("Not Connected", "secondary"),
+                "" => ("Waiting", "secondary"),
+                _ => ("Needs You", "warning"),
+            };
+            ui.push_id(("plugin-sync", &id), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.wrapped_label(name);
+                    crate::widgets::badge(ui, label, variant);
+                    if !text("text").is_empty() {
+                        ui.wrapped_label(text("text"));
+                    }
+                    if let Some(page) = sync["page"].as_str()
+                        && crate::widgets::icon_button(ui, text("icon"), &format!("Open {name}"), "secondary").clicked()
+                    {
+                        self.open_page = Some(crate::plugin_page::page_url(&id, page, &sync["params"].as_object().cloned().unwrap_or_default()));
+                    }
+                    if !running && text("state") != "setup" && crate::widgets::icon_button(ui, "refresh", "Sync Now", "primary").clicked() {
+                        self.call("plugin_sync_now", json!({ "id": id }), |r| match r {
+                            Ok(_) => Incoming::Kept,
+                            Err(err) => Incoming::Changed(None, Err(err), ""),
+                        });
+                    }
+                });
+            });
+        }
+    }
+
+    /// A project's tasks that aren't private yet, being files in its folder, or that are kept for it where its folder
+    /// was before, each with the button that makes them so.
+    fn private_ui(&mut self, ui: &mut Ui, list: &Value) {
+        let tasks = |count: u64| if count == 1 { String::from("1 task") } else { format!("{count} tasks") };
+        let in_folder = list["inFolder"].as_u64().unwrap_or(0);
+        if in_folder > 0 {
+            let (is, its) = if in_folder == 1 { ("is a file", "it's") } else { ("are files", "they're") };
+            crate::widgets::alert(
+                ui,
+                &format!("{} {is} in this project's {}, so {its} committed with it for everyone to see. New tasks are private to you.", tasks(in_folder), taskproxy::services::tasks::DATA_DIR),
+                "warning",
+                false,
+            );
+            if crate::widgets::icon_button(ui, "lock", "Make Tasks Private", "primary").clicked() {
+                self.confirm_private = Some(in_folder);
+            }
+        }
+        for kept in list["elsewhere"].as_array().into_iter().flatten() {
+            let (path, count) = (kept["path"].as_str().unwrap_or_default().to_string(), kept["tasks"].as_u64().unwrap_or(0));
+            crate::widgets::alert(ui, &format!("{} of this project's solutions {} kept for {path}, a folder that's gone.", tasks(count), if count == 1 { "is" } else { "are" }), "info", false);
+            if ui.push_id(&path, |ui| crate::widgets::icon_button(ui, "download", "Use Them Here", "primary")).clicked() {
+                self.call("tasks_take", json!({ "from": path }), |r| Incoming::Changed(None, r, "The tasks are in this project now."));
+            }
+        }
     }
 
     /// The toggles deciding what the list shows, each in a box of its own, side by side: the type shown (one at a
@@ -855,6 +944,7 @@ impl TasksPage {
             }
             Some(Ok(list)) => list.clone(),
         };
+        self.private_ui(ui, &list);
         self.toggles_ui(ui, &list);
         for unreadable in list["unreadable"].as_array().into_iter().flatten() {
             crate::widgets::alert(ui, &format!("{} can't be read: {}", unreadable["file"].as_str().unwrap_or_default(), unreadable["why"].as_str().unwrap_or_default()), "warning", false);
@@ -1357,7 +1447,7 @@ impl TasksPage {
         if let Some(id) = self.confirm_delete.clone() {
             let mut open = true;
             let name = self.item.as_ref().and_then(|i| i.as_ref().ok()).and_then(|i| i["name"].as_str()).unwrap_or("this item").to_string();
-            if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Item", &format!("Delete {name}? Its file is removed; git history keeps it."), "Delete", "Cancel") {
+            if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Item", &delete_question(&name, self.item.as_ref().and_then(|i| i.as_ref().ok()).and_then(|i| i["kind"].as_str()), self.scope), "Delete", "Cancel") {
                 if yes {
                     self.chosen = None;
                     self.item = None;
@@ -1367,6 +1457,20 @@ impl TasksPage {
                 self.confirm_delete = None;
             } else if !open {
                 self.confirm_delete = None;
+            }
+        }
+        if let Some(tasks) = self.confirm_private {
+            let mut open = true;
+            let folder = format!("{}/{}", self.project.as_deref().unwrap_or_default(), taskproxy::services::tasks::DATA_DIR);
+            let (what, them) = if tasks == 1 { (String::from("the 1 task"), "its file") } else { (format!("the {tasks} tasks"), "their files") };
+            let question = format!("Keep {what} in {folder} privately on this computer, and remove {them} from that folder? Anyone else working on the project loses {them} once you commit and push.");
+            if let Some(yes) = ui.confirm_dialog(&mut open, "Make Tasks Private", &question, "Make Private", "Cancel") {
+                if yes {
+                    self.call("tasks_make_private", json!({}), |r| Incoming::Changed(None, r, "The tasks are private to you now."));
+                }
+                self.confirm_private = None;
+            } else if !open {
+                self.confirm_private = None;
             }
         }
         if self.leave.is_some() {
@@ -1422,6 +1526,15 @@ impl TasksPage {
                 self.ask_item(&id);
             }
         }
+    }
+}
+
+/// What Delete Item asks: only a project's problems and solutions are files git keeps.
+fn delete_question(name: &str, kind: Option<&str>, scope: usize) -> String {
+    if scope == 0 && kind != Some("task") {
+        format!("Delete {name}? Its file is removed; git history keeps it.")
+    } else {
+        format!("Delete {name}? It's kept only on this computer, so it can't be brought back.")
     }
 }
 

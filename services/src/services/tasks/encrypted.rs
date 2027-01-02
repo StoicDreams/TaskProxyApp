@@ -1,6 +1,7 @@
-//! The computer's task items (those in no project): the item files' texts by name, kept in one encrypted file in the
-//! app-local data folder, as the other `.enc` files are. A backend of the item store (`taskproxy_items::Backend`), and
-//! what synced items are read from and written to (`remote::variable_sync`'s `tasks` scope).
+//! Item files' texts by name, kept in one encrypted file in the app-local data folder, as the other `.enc` files are:
+//! the computer's task items (those in no project), and each project's private tasks (`project_files.rs`). A backend of
+//! the item store (`taskproxy_items::Backend`), and what synced items are read from and written to
+//! (`remote::variable_sync`'s `tasks` scope).
 
 use crate::prelude::*;
 use std::collections::BTreeMap;
@@ -17,15 +18,29 @@ fn other(err: impl ToString) -> io::Error {
     io::Error::other(err.to_string())
 }
 
+fn read(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    match crate::appdata::read_encrypted_now(path)? {
+        None => Ok(BTreeMap::new()),
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|err| format!("The task items kept can't be read: {err}")),
+    }
+}
+
 impl EncryptedFiles {
     /// What `path` holds (nothing yet: none). A file the key can't read, or that isn't a list of files, is an error,
     /// so it's never written over with a blank one.
     pub(crate) fn load(path: PathBuf) -> Result<EncryptedFiles, String> {
-        let files = match crate::appdata::read_encrypted_now(&path)? {
-            None => BTreeMap::new(),
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|err| format!("The computer's task items can't be read: {err}"))?,
-        };
+        let files = read(&path)?;
         Ok(EncryptedFiles { path, files: Arc::new(Mutex::new(files)) })
+    }
+
+    /// What the encrypted file holds now, read from it again.
+    pub(crate) fn saved(&self) -> Result<BTreeMap<String, String>, String> {
+        read(&self.path)
+    }
+
+    /// One file's text.
+    pub(crate) fn text(&self, name: &str) -> Option<String> {
+        self.lock().get(name).cloned()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {

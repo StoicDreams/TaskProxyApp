@@ -294,6 +294,7 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(crate::services::ai::plan_usage::PlanAnswers::default())
         .manage(crate::services::log_reports::LogIndexState::default())
         .manage(crate::services::tasks::TasksState::default())
+        .manage(crate::plugins::sync::SyncState::default())
         .manage(crate::services::project_watch::OpenFiles::default())
         .manage(crate::services::project_watch::ShownRepos::default())
         .manage(crate::services::git_watch::SentStatuses::default())

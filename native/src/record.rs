@@ -930,8 +930,16 @@ fn logs_page(r: &mut Recorder) -> Result<(), String> {
 fn tasks_page(r: &mut Recorder) -> Result<(), String> {
     let root = taskproxy::shell_view::open_project_path(&r.app).unwrap_or_default();
     crate::demo::make_tasks(std::path::Path::new(&root))?;
+    // (Private, as tasks made in the app are)
+    call(&r.app, "tasks_make_private", serde_json::json!({}))?;
     route(r, "/tasks")?;
     r.find(Role::ToggleButton, "Problem Cart total rounds the wrong way").map(|_| ())
+}
+
+/// The Task Story plugin's page, its screens the plugin's demo's (`demo::show_task_story`).
+fn task_story(r: &mut Recorder, path: &str) -> Result<(), String> {
+    crate::demo::show_task_story(&r.app)?;
+    route(r, path)
 }
 
 /// The open project trusted (its scripts, triggers, servers and services run only then); its folder.
@@ -1676,6 +1684,17 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.wait(1200)?;
         let added = r.harness.all(Role::Label).into_iter().rfind(|l| l.label == "Status").ok_or("No Status row")?;
         r.move_to_node(&added)
+    }),
+    ("task-story/sync", |r| task_story(r, "/plugin/task-story/sync"), |r| {
+        r.click(Role::Button, "Choose What to Keep", 1800)?;
+        r.move_to(Role::Button, "Keep Task Story's")?;
+        r.wait(900)?;
+        r.click(Role::Button, "Keep Task Proxy's", 1800)
+    }),
+    ("task-story/connect", |r| task_story(r, "/plugin/task-story/connect"), |r| {
+        r.click(Role::Button, "See What Would Change", 1400)?;
+        r.click_starting(Role::Link, "▸ Added to Task Story", 1600)?;
+        r.click(Role::Button, "Start Syncing", 2000)
     }),
     ("github/issues", |r| github(r, "/plugin/github/issues"), |r| {
         // (Over the issues, then a label added to one in place)

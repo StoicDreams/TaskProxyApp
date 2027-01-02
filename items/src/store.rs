@@ -280,7 +280,7 @@ impl Store {
         self.linked_to(solution_id).into_iter().filter(|i| i.kind == Kind::Task).collect()
     }
 
-    /// A problem's solutions with their tasks: what publishing it writes into its story and removes.
+    /// A problem's solutions with their tasks: what publishing it removes (its story holds the solutions).
     pub fn story_parts(&self, problem_id: &str) -> Vec<&Item> {
         let mut parts: Vec<&Item> = Vec::new();
         for s in self.solutions_of(problem_id) {
@@ -624,7 +624,8 @@ impl Store {
     }
 
     /// The story publishing a problem would write, for the dialog's preview: the problem's fields under Problem, and
-    /// each solution with its fields under Implemented (Done) or Dropped (Cancelled).
+    /// each solution with its fields under Implemented (Done) or Dropped (Cancelled). Their tasks are left out: a story
+    /// is for everyone working on the project, and tasks are private to their person.
     pub fn story_preview(&self, problem_id: &str, now: &str) -> Result<Item, StoreError> {
         let problem = self
             .get(problem_id)
@@ -670,15 +671,6 @@ impl Store {
                     for (name, value) in &s.fields {
                         text.push_str(&format!("\n\n#### {name}\n\n{value}"));
                     }
-                    let tasks = self.tasks_of(&s.id);
-                    if !tasks.is_empty() {
-                        text.push_str("\n\n#### Tasks\n");
-                        for t in tasks {
-                            let status = t.status().map_or("", |st| st.label());
-                            let summary = t.field("Summary").and_then(|v| v.lines().find(|l| !l.trim().is_empty())).map(|l| format!(": {}", l.trim())).unwrap_or_default();
-                            text.push_str(&format!("\n- **{}** ({status}){summary}", t.name));
-                        }
-                    }
                     text
                 })
                 .collect();
@@ -690,26 +682,14 @@ impl Store {
             .iter()
             .map(|s| serde_json::to_string(&s.id).expect("a string"))
             .collect();
-        story.extra.push((
-            "problem".into(),
-            format!(" {}", serde_json::to_string(&problem.id).expect("a string")),
-        ));
+        story.set_story_problem(&problem.id);
         story.extra.push(("solutions".into(), format!(" [{}]", ids.join(", "))));
-        let tasks: Vec<String> = self
-            .story_parts(problem_id)
-            .iter()
-            .filter(|i| i.kind == Kind::Task)
-            .map(|t| serde_json::to_string(&t.id).expect("a string"))
-            .collect();
-        if !tasks.is_empty() {
-            story.extra.push(("tasks".into(), format!(" [{}]", tasks.join(", "))));
-        }
         Ok(story)
     }
 
-    /// Publishes a problem: writes its story, then removes the problem's, its solutions' and their tasks' files (git history keeps
-    /// them). Returns the story. One of those files changed on disk since it was read is a conflict, and nothing is
-    /// written: the story would tell the old one, and removing it would lose the new.
+    /// Publishes a problem: writes its story, then removes the problem, its solutions and their tasks. Returns the
+    /// story. One of those files changed on disk since it was read is a conflict, and nothing is written: the story
+    /// would tell the old one, and removing it would lose the new.
     pub fn publish(&mut self, problem_id: &str, now: &str) -> Result<Item, StoreError> {
         let story = self.story_preview(problem_id, now)?;
         let solutions: Vec<String> = self.story_parts(problem_id).iter().map(|s| s.id.clone()).collect();
@@ -721,6 +701,28 @@ impl Store {
             self.delete(id)?;
         }
         Ok(story)
+    }
+
+    /// Keeps a story published elsewhere (Task Story), and removes the problem it tells of, when it's here, with its
+    /// solutions and their tasks. Returns the ids removed. One of those files changed on disk since it was read is a
+    /// conflict, and nothing is written.
+    pub fn take_story(&mut self, story: Item, problem_id: &str) -> Result<Vec<String>, StoreError> {
+        if story.kind != Kind::Story {
+            return Err(StoreError::Invalid(format!("{} isn't a story", story.name)));
+        }
+        let mut gone: Vec<String> = Vec::new();
+        if self.get(problem_id).is_some_and(|p| p.kind == Kind::Problem) {
+            gone.extend(self.story_parts(problem_id).iter().map(|part| part.id.clone()));
+            gone.push(problem_id.to_string());
+        }
+        for id in &gone {
+            self.unchanged_on_disk(id)?;
+        }
+        self.write_item(story, None)?;
+        for id in &gone {
+            self.delete(id)?;
+        }
+        Ok(gone)
     }
 }
 
@@ -1282,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn a_solutions_tasks_are_finished_before_its_story_and_go_into_it() {
+    fn a_solutions_tasks_are_finished_before_its_story_and_left_out_of_it() {
         let memory = MemoryBackend::new();
         let mut store = Store::with_backend(memory.clone()).unwrap();
         let problem = add(&mut store, Kind::Problem, "Slow start", &[]);
@@ -1294,8 +1296,7 @@ mod tests {
         done.set_status(Some(Status::Done));
         store.save(done).unwrap();
         let story = store.publish(&problem, LATER).unwrap();
-        let implemented = story.field("Implemented").unwrap();
-        assert!(implemented.contains("#### Tasks\n\n- **Measure it** (Done): About Measure it."), "{implemented}");
+        assert!(!story.to_markdown().contains("Measure it") && !story.to_markdown().contains(&measure), "{}", story.to_markdown());
         assert_eq!(memory.files().len(), 1, "the task went with its solution");
     }
 

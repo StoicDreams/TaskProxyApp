@@ -1,7 +1,7 @@
 //! The plugin commands the UI calls through `webui.proxy.plugins`.
 use super::manifest::PluginManifest;
 use super::registry::{InstalledPlugin, Registry};
-use super::runtime::{self, AiSend, CallContext, NetworkHttp, PluginStore};
+use super::runtime::{self, AiSend, AppSide, CallContext, NetworkHttp, PluginStore};
 use super::settings::PluginSettings;
 use crate::prelude::*;
 use crate::services::git_controller::{find_git_repos, selected_repo};
@@ -102,7 +102,11 @@ fn settings_file(id: &str) -> String {
     format!("plugin-{}-settings.enc", id)
 }
 
-/// The open project's id, which plugin settings are kept by.
+/// The open project's id, which plugins' settings and storage are kept by.
+pub(super) fn open_project_id(app: &AppCtx) -> Option<String> {
+    current_project(app)
+}
+
 fn current_project(app: &AppCtx) -> Option<String> {
     get_state_data::<ProjectData>(app)
         .ok()
@@ -464,6 +468,24 @@ impl AiSend for AppAi {
     }
 }
 
+/// The open project's items and the user's account, for a plugin's calls.
+struct App(AppCtx);
+
+impl AppSide for App {
+    fn tasks_read(&self, plugin: &str, root: &Path) -> Result<Value, String> {
+        crate::services::tasks::plugins::read(&self.0, root, plugin)
+    }
+
+    fn tasks_write(&self, plugin: &str, root: &Path, changes: Vec<crate::services::tasks::plugins::Change>) -> Result<Value, String> {
+        crate::services::tasks::plugins::write(&self.0, root, plugin, changes)
+    }
+
+    fn account(&self, request: &super::account::AccountRequest) -> Result<runtime::HttpResponse, String> {
+        let request = request.clone();
+        crate::app::block_on(async move { super::account::send(&request).await })
+    }
+}
+
 /// A saved project a plugin call runs in when it isn't the open one, as Git Across Repos calls it: its folder, the repo
 /// in it the call is about (`""` for the project's own), and its saved values.
 #[derive(Clone)]
@@ -520,7 +542,14 @@ async fn run_in(app: &AppCtx, id: &str, export: &'static str, input: Value, scop
                 };
                 (Some(scope.root), Some(repo), Some(scope.repo))
             }
-            None => project_and_repo(&app_handle),
+            None => {
+                let open = project_and_repo(&app_handle);
+                // (Another opened since its settings and storage were read would be read and written with this one's)
+                if current_project(&app_handle) != project {
+                    return Err(String::from("Another project was opened meanwhile. Try again."));
+                }
+                open
+            }
         };
         let context = Arc::new(CallContext {
             manifest,
@@ -531,6 +560,7 @@ async fn run_in(app: &AppCtx, id: &str, export: &'static str, input: Value, scop
             selected_repo,
             http: Arc::new(NetworkHttp),
             ai: Arc::new(AppAi(app_handle.clone())),
+            app: Arc::new(App(app_handle.clone())),
             budget: Arc::default(),
         });
         runtime::call(&compiled.compiled, export, &input, context)
@@ -882,7 +912,9 @@ pub(crate) async fn plugin_action(
     if let Some(shown) = shown(&app_handle) {
         return Ok((shown.action)(&id, &request));
     }
-    run(&app_handle, &id, "action", request).await
+    let result = run(&app_handle, &id, "action", request).await?;
+    super::sync::after_action(&app_handle, &id, &result);
+    Ok(result)
 }
 
 /// A card from each enabled plugin that contributes to the Git Controller, about the selected repo's branch.
@@ -1327,6 +1359,26 @@ pub(crate) async fn add_commit_line(app: &AppCtx, text: &str) -> Result<String, 
     } else {
         String::from("The commit message already has that line.")
     })
+}
+
+/// The plugins turned on and set up for the open project that contribute `point`.
+pub(super) async fn enabled_contributing(app: &AppCtx, point: &str) -> Vec<PluginManifest> {
+    let Ok(registry) = registry(app) else { return Vec::new() };
+    let mut found = Vec::new();
+    for installed in registry.list().into_iter().filter(|installed| installed.enabled) {
+        if let Ok(manifest) = registry.manifest(&installed)
+            && manifest.contributes(point)
+            && plugin_set_up(app, &manifest).await
+        {
+            found.push(manifest);
+        }
+    }
+    found
+}
+
+/// Has a plugin sync the open project (the spec's `sync` contribution).
+pub(super) async fn run_sync(app: &AppCtx, id: &str, asked: bool) -> Result<Value, String> {
+    run(app, id, "sync", json!({ "asked": asked })).await
 }
 
 /// The notifications of each enabled plugin that contributes them, for the Alerts panel, as

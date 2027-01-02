@@ -41,6 +41,8 @@ pub fn start(app: &AppCtx) {
     crate::app::spawn(crate::services::git_watch::watch(app.clone()));
     // The Tasks page's items changed on disk, read again.
     crate::services::tasks::watch(app);
+    // The open project kept in step with the services its plugins sync it with.
+    crate::plugins::sync::watch(app);
     // The open project's triggers turned on here, run when their moment comes.
     crate::services::triggers::watch(app);
     // The open project's tests run again when a file is saved, where Run on Save is on.

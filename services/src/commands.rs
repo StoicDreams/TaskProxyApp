@@ -388,6 +388,8 @@ commands! {
     Work tasks_publish => tasks::tasks_publish(app, task_scope(a)?, &a.get::<String>("id")?).await;
     View tasks_stories => tasks::tasks_stories(app, task_scope(a)?, &a.get::<Option<String>>("search")?.unwrap_or_default());
     View tasks_all_projects => tasks::tasks_all_projects(app, a.get::<Option<tasks::FilterArg>>("filter")?.unwrap_or_default()).await;
+    Work tasks_make_private => tasks::tasks_make_private(app).await;
+    Work tasks_take => tasks::tasks_take(app, &a.get::<String>("from")?).await;
     Work tasks_import_preview => tasks::tasks_import_preview(app, a.get::<Option<tasks::ImportPages>>("pages")?.unwrap_or_default()).await;
     Work tasks_import => tasks::tasks_import(app, a.get("items")?, from.is_browser()).await;
     View parts_list => parts::parts_read(app);
@@ -520,6 +522,7 @@ commands! {
     View plugin_branch_info => crate::plugins::commands::plugin_branch_info(app.clone()).await;
     View plugin_file_notes => crate::plugins::commands::plugin_file_notes(app.clone(), a.get("repo")?, a.get("path")?).await;
     View plugin_notifications => crate::plugins::commands::plugin_notifications(app.clone()).await;
+    View plugin_syncs => crate::plugins::sync::plugin_syncs(app.clone()).await;
     View plugin_settings => crate::plugins::commands::plugin_settings(app.clone(), a.get("id")?).await;
     View myfi_account => myfi::myfi_account().await;
     // The app asks both as it starts, and neither says more than a version number or that a key exists.
@@ -704,6 +707,7 @@ commands! {
         }
         crate::plugins::commands::plugin_host_action(app.clone(), a.get("id")?, action).await
     };
+    Work plugin_sync_now => crate::plugins::sync::plugin_sync_now(app.clone(), a.get("id")?).await;
     Work plugin_notification_read => crate::plugins::commands::plugin_notification_read(
         app.clone(), a.get("id")?, a.get("notification")?,
     ).await;

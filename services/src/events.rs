@@ -30,6 +30,8 @@ pub(crate) const BROWSER_EVENTS: &[&str] = &[
     crate::services::project_watch::HEAD_CHANGED,
     // (Which items changed, by id: no text)
     crate::services::tasks::CHANGED,
+    // (The project's and the plugin's ids)
+    crate::plugins::sync::CHANGED,
     // (The project and what ran, or why it couldn't: no values)
     crate::services::test_runner::CHANGED,
 ];

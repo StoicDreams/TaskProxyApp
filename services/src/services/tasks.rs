@@ -1,6 +1,8 @@
 //! The Tasks page's items (Problems, Solutions, Tasks and Stories), kept by the `taskproxy-items` store:
 //!
-//! - **Project items:** the open project's `.taskproxy/data/`, one markdown file each, committed with it. The store is
+//! - **Project items:** the open project's problems, solutions and stories in its `.taskproxy/data/`, one markdown file
+//!   each, committed with it, and its tasks, private to the person, in an encrypted file in the app-local data folder
+//!   (`project_files.rs`). The store is
 //!   opened for the project open when first asked, and opened again when another project opens. Files changed on disk
 //!   (a pull, a checkout, an agent) come through the project watcher (`project_watch`'s `project-files-changed`) into
 //!   `reload_changed`, and the window is told (`tasks-changed`).
@@ -17,6 +19,10 @@
 mod encrypted;
 #[path = "tasks/import.rs"]
 mod import;
+#[path = "tasks/project_files.rs"]
+mod project_files;
+#[path = "tasks/plugins.rs"]
+pub(crate) mod plugins;
 #[cfg(test)]
 #[path = "tasks/tests.rs"]
 mod tests;
@@ -24,6 +30,7 @@ mod tests;
 pub use taskproxy_items as items;
 
 pub(crate) use encrypted::EncryptedFiles;
+use project_files::ProjectFiles;
 pub use import::{ImportItem, ImportPages, tasks_import, tasks_import_preview};
 
 use crate::prelude::*;
@@ -33,7 +40,7 @@ use taskproxy_items::{StoryBlocker, Filter, Item, Kind, QUICK_TAGS_FILE, Status,
 
 /// What the window follows to read items again: `{scope, changed, removed}`.
 pub const CHANGED: &str = "tasks-changed";
-/// Where a project keeps its items.
+/// Where a project keeps its items, but for its tasks.
 pub const DATA_DIR: &str = ".taskproxy/data";
 /// The computer's items, in the app-local data folder.
 pub(crate) const COMPUTER_FILE: &str = "computer-items.enc";
@@ -61,10 +68,19 @@ impl Scope {
     }
 }
 
+/// The open project's store.
+struct OpenProject {
+    root: PathBuf,
+    files: ProjectFiles,
+    store: Store,
+    /// Private tasks kept for it at a folder that's gone, with how many.
+    elsewhere: Vec<(String, usize)>,
+}
+
 /// The stores open: the open project's (with its folder) and the computer's (with sync's handle on its files).
 #[derive(Default)]
 pub(crate) struct TasksState {
-    project: Mutex<Option<(PathBuf, Store)>>,
+    project: Mutex<Option<OpenProject>>,
     computer: Mutex<Option<(EncryptedFiles, Store)>>,
 }
 
@@ -107,24 +123,31 @@ pub(crate) fn computer_files(app: &AppCtx) -> Result<EncryptedFiles, String> {
     held.as_ref().map(|(files, _)| files.clone()).ok_or_else(|| String::from("The computer's task items aren't open."))
 }
 
+/// Runs `work` on the open project's store and files, opening them when they aren't (or another project opened since).
+fn with_project<T>(app: &AppCtx, work: impl FnOnce(&mut OpenProject) -> Result<T, String>) -> Result<T, String> {
+    let state = app.state::<TasksState>();
+    let root = open_root(app)?;
+    let mut held = state.project.lock().map_err(|e| e.to_string())?;
+    // (`.taskproxy` may be a link a repository brought, leading out of the project: asked each time, as a
+    // checkout or pull can make it one after the store opened, and its writes would follow it)
+    crate::common::ensure_inside_root(&root, &root.join(DATA_DIR))
+        .map_err(|_| format!("{DATA_DIR} leads outside the project, so its tasks aren't read or written."))?;
+    if held.as_ref().is_none_or(|open| open.root != root) {
+        let data = crate::appdata::app_data_dir(app)?;
+        let files = ProjectFiles::open(&data, &root)?;
+        let store = Store::with_backend(files.clone()).map_err(|err| format!("The project's tasks can't be read: {err}"))?;
+        let elsewhere = project_files::kept_elsewhere(&data, &files, &store);
+        *held = Some(OpenProject { root, files, store, elsewhere });
+    }
+    work(held.as_mut().expect("opened"))
+}
+
 /// Runs `work` on a scope's store, opening it first when it isn't (or another project opened since).
 pub(crate) fn with_store<T>(app: &AppCtx, scope: Scope, work: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
-    let state = app.state::<TasksState>();
     match scope {
-        Scope::Project => {
-            let root = open_root(app)?;
-            let mut held = state.project.lock().map_err(|e| e.to_string())?;
-            // (`.taskproxy` may be a link a repository brought, leading out of the project: asked each time, as a
-            // checkout or pull can make it one after the store opened, and its writes would follow it)
-            crate::common::ensure_inside_root(&root, &root.join(DATA_DIR))
-                .map_err(|_| format!("{DATA_DIR} leads outside the project, so its tasks aren't read or written."))?;
-            if held.as_ref().is_none_or(|(at, _)| *at != root) {
-                let store = Store::open(root.join(DATA_DIR)).map_err(|err| format!("The project's tasks can't be read: {err}"))?;
-                *held = Some((root, store));
-            }
-            work(&mut held.as_mut().expect("opened").1)
-        }
+        Scope::Project => with_project(app, |open| work(&mut open.store)),
         Scope::Computer => {
+            let state = app.state::<TasksState>();
             let mut held = state.computer.lock().map_err(|e| e.to_string())?;
             if held.is_none() {
                 let files = EncryptedFiles::load(crate::appdata::app_data_dir(app)?.join(COMPUTER_FILE))?;
@@ -342,7 +365,14 @@ fn known_tags(store: &Store) -> Vec<String> {
 
 /// The dashboard: the items the filter shows, in order, the quick tags offered, every tag to filter by, every item
 /// that can be linked to (`choices`), how many stories there are, and files that couldn't be read.
+///
+/// A project's also say how many tasks are still files in its folder (`inFolder`), and the tasks kept for it where its
+/// folder was before (`elsewhere`: `[{path, tasks}]`).
 pub fn tasks_list(app: &AppCtx, scope: Scope, filter: FilterArg) -> Result<Value, String> {
+    let (in_folder, elsewhere) = match scope {
+        Scope::Computer => (0, Vec::new()),
+        Scope::Project => with_project(app, |open| Ok((open.files.in_folder().map_err(|err| err.to_string())?.len(), open.elsewhere.clone())))?,
+    };
     with_store(app, scope, |store| {
         let filter = filter.filter();
         let items: Vec<Value> = store.list(&filter).into_iter().map(|item| shown(store, item)).collect();
@@ -357,6 +387,8 @@ pub fn tasks_list(app: &AppCtx, scope: Scope, filter: FilterArg) -> Result<Value
             "stories": store.of_kind(Kind::Story).len(),
             "unreadable": problems,
             "inherits": filter.inherited_tags(),
+            "inFolder": in_folder,
+            "elsewhere": elsewhere.iter().map(|(path, tasks)| json!({ "path": path, "tasks": tasks })).collect::<Vec<_>>(),
         }))
     })
 }
@@ -619,6 +651,9 @@ pub async fn tasks_delete(app: &AppCtx, scope: Scope, id: &str) -> Result<Value,
         require_links(store, &[], &[id])?;
         store.delete(id).map_err(error)
     })?;
+    if scope == Scope::Project {
+        plugins::add_gone(app, std::slice::from_ref(&item), "deleted", None);
+    }
     after(app, scope, &[], std::slice::from_ref(&item.id), held).await;
     Ok(json!({ "deleted": item.id }))
 }
@@ -661,6 +696,35 @@ pub async fn tasks_tag(app: &AppCtx, scope: Scope, id: &str, tag: &str, on: bool
     Ok(answer.0)
 }
 
+/// Moves the open project's tasks that are files in its folder to the person's private ones. How many moved.
+pub async fn tasks_make_private(app: &AppCtx) -> Result<Value, String> {
+    let moved = with_project(app, |open| {
+        let moved = open.files.make_private();
+        // (Read again either way: some may have moved before one failed)
+        open.store.reload_all().map_err(|err| err.to_string())?;
+        moved
+    });
+    changed(app, Scope::Project, &[], &[]);
+    Ok(json!({ "moved": moved?.len() }))
+}
+
+/// Gives the open project the private tasks kept for it when its folder was at `from`, one of those its list offers.
+/// How many it took.
+pub async fn tasks_take(app: &AppCtx, from: &str) -> Result<Value, String> {
+    let data = crate::appdata::app_data_dir(app)?;
+    let taken = with_project(app, |open| {
+        if !open.elsewhere.iter().any(|(path, _)| path == from) {
+            return Err(format!("No tasks of this project are kept for {from}."));
+        }
+        let taken = open.files.take_from(&data, from)?;
+        open.store.reload_all().map_err(|err| err.to_string())?;
+        open.elsewhere.clear();
+        Ok(taken)
+    })?;
+    changed(app, Scope::Project, &[], &[]);
+    Ok(json!({ "moved": taken.len() }))
+}
+
 /// The quick tags the dashboard offers.
 pub fn tasks_quick_tags(app: &AppCtx, scope: Scope) -> Result<Value, String> {
     with_store(app, scope, |store| Ok(json!(store.quick_tags())))
@@ -687,17 +751,20 @@ pub fn tasks_story_preview(app: &AppCtx, scope: Scope, id: &str) -> Result<Value
     })
 }
 
-/// Publishes a problem: writes its story and removes the problem's and its solutions' files. The story.
+/// Publishes a problem: writes its story and removes the problem, its solutions and their tasks. The story.
 pub async fn tasks_publish(app: &AppCtx, scope: Scope, id: &str) -> Result<Value, String> {
     let held = hold(app, scope).await;
-    let (story, removed) = with_store(app, scope, |store| {
-        let mut removed: Vec<String> = store.story_parts(id).iter().map(|s| s.id.clone()).collect();
-        removed.push(id.to_string());
-        let gone: Vec<&str> = removed.iter().map(String::as_str).collect();
+    let (story, parts) = with_store(app, scope, |store| {
+        let parts: Vec<Item> = store.story_parts(id).into_iter().chain(store.get(id)).cloned().collect();
+        let gone: Vec<&str> = parts.iter().map(|item| item.id.as_str()).chain([id]).collect();
         require_links(store, &[], &gone)?;
         let story = store.publish(id, &now()).map_err(error)?;
-        Ok((plain(&story), removed))
+        Ok((plain(&story), parts))
     })?;
+    if scope == Scope::Project {
+        plugins::add_gone(app, &parts, "published", None);
+    }
+    let removed: Vec<String> = parts.into_iter().map(|item| item.id).collect();
     let story_id = story["id"].as_str().unwrap_or_default().to_string();
     after(app, scope, &[story_id], &removed, held).await;
     Ok(story)
@@ -714,6 +781,7 @@ pub async fn tasks_all_projects(app: &AppCtx, filter: FilterArg) -> Result<Value
     let projects: Vec<(String, String)> = app.state::<SharedProjects>().lock().map_err(|e| e.to_string())?.iter().map(|p| (p.name.clone(), p.path.clone())).collect();
     let open = app.state::<CurrentProject>().lock().map(|p| p.path.clone()).unwrap_or_default();
     let shown_filter = filter.filter();
+    let data = crate::appdata::app_data_dir(app)?;
     let listed = task::spawn_blocking({
         let filter = shown_filter.clone();
         move || {
@@ -722,12 +790,10 @@ pub async fn tasks_all_projects(app: &AppCtx, filter: FilterArg) -> Result<Value
                 .map(|(name, path)| {
                     let dir = Path::new(&path).join(DATA_DIR);
                     // (As the open project's are: never through a `.taskproxy` that's a link out of the project)
-                    let read = if !dir.is_dir() {
-                        Store::with_backend(taskproxy_items::MemoryBackend::new()).map_err(|err| err.to_string())
-                    } else if crate::common::ensure_inside_root(Path::new(&path), &dir).is_err() {
+                    let read = if crate::common::ensure_inside_root(Path::new(&path), &dir).is_err() {
                         Err(format!("{DATA_DIR} leads outside the project, so its tasks aren't read."))
                     } else {
-                        Store::open(&dir).map_err(|err| err.to_string())
+                        ProjectFiles::open(&data, Path::new(&path)).and_then(|files| Store::with_backend(files).map_err(|err| err.to_string()))
                     };
                     match read {
                         Ok(store) => json!({ "name": name, "path": path, "open": path == open, "items": store.list(&filter).into_iter().map(|i| shown(&store, i)).collect::<Vec<_>>() }),
@@ -755,7 +821,7 @@ fn files_changed(app: &AppCtx, root: &str, files: &[String]) {
     let reloaded = (|| {
         let state = app.try_state::<TasksState>()?;
         let mut held = state.project.lock().ok()?;
-        let (at, store) = held.as_mut()?;
+        let OpenProject { root: at, store, .. } = held.as_mut()?;
         if at.to_string_lossy().replace('\\', "/") != root {
             return None;
         }

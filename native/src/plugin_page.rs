@@ -125,6 +125,8 @@ type Listed = (Option<String>, Vec<taskproxy::shell_view::NavLink>, Vec<TextPage
 /// the pages they offer where text is selected.
 pub struct PluginNav {
     app: AppCtx,
+    /// The plugin that last synced the project, whose page is drawn again.
+    synced: Arc<Mutex<Option<String>>>,
     /// Its listener for plugins changing, let go with it (a remote screen's shell comes and goes).
     listener: u64,
     listed: Arc<Mutex<Option<Listed>>>,
@@ -144,18 +146,29 @@ impl Drop for PluginNav {
 impl PluginNav {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PluginNav {
         let stale = Arc::new(Mutex::new(true));
+        let synced: Arc<Mutex<Option<String>>> = Arc::default();
         let listener = {
-            let (stale, wake) = (stale.clone(), wake.clone());
-            taskproxy::events::listen(&app, move |event, _| {
+            let (stale, synced, wake) = (stale.clone(), synced.clone(), wake.clone());
+            taskproxy::events::listen(&app, move |event, payload| {
                 if event == "plugins-changed" {
                     if let Ok(mut s) = stale.lock() {
                         *s = true;
                     }
                     wake();
+                } else if event == taskproxy::plugins::sync::CHANGED && payload["running"] == false {
+                    if let Ok(mut synced) = synced.lock() {
+                        *synced = payload["plugin"].as_str().map(String::from);
+                    }
+                    wake();
                 }
             })
         };
-        PluginNav { app, listener, listed: Arc::default(), stale, wake, for_project: None, links: Vec::new(), text_pages: Vec::new() }
+        PluginNav { app, synced, listener, listed: Arc::default(), stale, wake, for_project: None, links: Vec::new(), text_pages: Vec::new() }
+    }
+
+    /// The plugin that synced the project since this was last asked.
+    pub fn take_synced(&mut self) -> Option<String> {
+        self.synced.lock().ok()?.take()
     }
 
     /// Lists them again now.
@@ -200,6 +213,15 @@ impl PluginNav {
 pub fn theme(value: &Value) -> Option<&'static str> {
     let name = value.as_str()?;
     THEMES.iter().find(|t| **t == name).copied()
+}
+
+/// Whether what a plugin drew has a form in it.
+fn has_form(node: &Value) -> bool {
+    match node {
+        Value::Object(map) => map.get("type").is_some_and(|kind| kind == "form") || map.values().any(has_form),
+        Value::Array(list) => list.iter().any(has_form),
+        _ => false,
+    }
 }
 
 /// A plugin page's address, as `pageUrl` makes it.
@@ -804,6 +826,14 @@ impl PluginPage {
     fn close_side_state(&mut self) {
         self.side = None;
         self.cover = false;
+    }
+
+    /// The plugin synced the project: its page is drawn again, unless a form or a question on it is being answered.
+    pub fn synced(&mut self, plugin: &str) {
+        let answering = self.dialog.is_some() || self.confirm.is_some() || self.running || matches!(&self.shown, Some(Ok(node)) if has_form(node));
+        if self.plugin == plugin && !answering {
+            self.load_page(false);
+        }
     }
 
     /// Loads the page; `fresh` (a search or refresh the user asked for) shows nothing from before first.
@@ -2776,6 +2806,22 @@ mod tests {
         }
         assert_eq!(Arc::strong_count(&wake), 2, "no waker spawned: only the page's and this one");
         assert!(page.borrow().mention_due.is_some() && page.borrow().reorder_due.is_some(), "still waiting");
+    }
+
+    /// A plugin's page is drawn again once it synced the project, but never under a form being filled in.
+    #[test]
+    fn a_synced_plugins_page_is_drawn_again_unless_it_has_a_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let loads = |node: Value, plugin: &str| {
+            let mut page = PluginPage::card(app.clone(), Arc::new(|| {}), "story", node);
+            page.synced(plugin);
+            page.load
+        };
+        let text = json!({ "type": "stack", "children": [{ "type": "text", "text": "In step" }] });
+        assert_eq!(loads(text.clone(), "story"), 1);
+        assert_eq!(loads(text, "jira"), 0, "another plugin's");
+        assert_eq!(loads(json!({ "type": "stack", "children": [{ "type": "form", "fields": [] }] }), "story"), 0);
     }
 
     /// An item dragged in a Reorder list the plugin draws again with fewer items before it's dropped is let go of:

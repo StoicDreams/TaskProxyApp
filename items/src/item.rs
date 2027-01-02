@@ -148,6 +148,18 @@ impl Item {
         self.fields.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 
+    /// The id of the problem a story tells of, which publishing keeps with it.
+    pub fn story_problem(&self) -> Option<String> {
+        let (_, raw) = self.extra.iter().find(|(key, _)| self.kind == Kind::Story && key == "problem")?;
+        serde_json::from_str(raw.trim()).ok()
+    }
+
+    /// Keeps the id of the problem a story tells of with it.
+    pub fn set_story_problem(&mut self, id: &str) {
+        self.extra.retain(|(key, _)| key != "problem");
+        self.extra.push((String::from("problem"), format!(" {}", serde_json::to_string(id).expect("a string"))));
+    }
+
     /// Sets a field's markdown. Blank lines at its start and space at its end are dropped, and a field left empty is
     /// removed. Fields are kept in the kind's order. Returns false (changing nothing) for a name the kind doesn't have.
     pub fn set_field(&mut self, name: &str, markdown: &str) -> bool {

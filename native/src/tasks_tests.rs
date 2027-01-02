@@ -155,32 +155,32 @@ async fn a_new_item_gets_the_toggles_tags() {
 async fn dragging_an_item_reorders_the_list() {
     let dir = tempfile::tempdir().unwrap();
     let (app, root) = project(dir.path()).await;
-    let letters = under_a_solution(&app, "Letters").await;
+    let letters = under_a_problem(&app, "Letters").await;
     for name in ["A", "B", "C"] {
-        call(&app, "tasks_new", json!({ "kind": "task", "name": name, "filter": letters })).await;
+        call(&app, "tasks_new", json!({ "kind": "solution", "name": name, "filter": letters })).await;
     }
     let (mut h, page) = harness(&app);
-    show(&mut h, "Tasks");
-    until(&mut h, &page, "listed", &|h, _| row(h, "Task C"));
+    show(&mut h, "Solutions");
+    until(&mut h, &page, "listed", &|h, _| row(h, "Solution C"));
     let files = |root: &Path| -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = std::fs::read_dir(root.join(".taskproxy/data")).unwrap().map(|e| e.unwrap().path()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap())).collect();
         out.sort();
         out
     };
     let before = files(&root);
-    let c = h.get(Role::ToggleButton, "Task C").rect.center();
+    let c = h.get(Role::ToggleButton, "Solution C").rect.center();
     h.drag_hold(c, c - vec2(0.0, 10.0));
-    let a = h.get(Role::ToggleButton, "Task A").rect;
+    let a = h.get(Role::ToggleButton, "Solution A").rect;
     h.release_at(vec2(a.center().x, a.min.y + 3.0));
     // (Read from the files themselves, as another tool would)
     let order = |root: &Path| -> Vec<String> {
         let store = taskproxy::services::tasks::items::Store::open(root.join(".taskproxy/data")).unwrap();
-        store.of_kind(taskproxy::services::tasks::items::Kind::Task).into_iter().map(|i| i.name.clone()).collect()
+        store.of_kind(taskproxy::services::tasks::items::Kind::Solution).into_iter().map(|i| i.name.clone()).collect()
     };
     until(&mut h, &page, "C first", &|_, _| order(&root) == vec!["C", "A", "B"]);
     let after = files(&root);
     assert_eq!(before.iter().zip(&after).filter(|(b, a)| b != a).count(), 1, "only the moved item's file changed");
-    until(&mut h, &page, "the list follows", &|h, _| h.get(Role::ToggleButton, "Task C").rect.min.y < h.get(Role::ToggleButton, "Task A").rect.min.y);
+    until(&mut h, &page, "the list follows", &|h, _| h.get(Role::ToggleButton, "Solution C").rect.min.y < h.get(Role::ToggleButton, "Solution A").rect.min.y);
 }
 
 /// A problem whose solutions are done is published from its Details: the dialog previews the story, and publishing
@@ -305,20 +305,20 @@ async fn a_box_clicked_in_an_items_details_is_ticked_in_its_file() {
 async fn a_file_changed_on_disk_while_edited_is_shown_as_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (app, root) = project(dir.path()).await;
-    let ours = under_a_solution(&app, "Ours").await;
-    let task = call(&app, "tasks_new", json!({ "kind": "task", "name": "Mine", "filter": ours })).await;
+    let ours = under_a_problem(&app, "Ours").await;
+    let task = call(&app, "tasks_new", json!({ "kind": "solution", "name": "Mine", "filter": ours })).await;
     let id = task["id"].as_str().unwrap().to_string();
     let (mut h, page) = harness(&app);
-    show(&mut h, "Tasks");
-    until(&mut h, &page, "listed", &|h, _| row(h, "Task Mine"));
-    h.click(Role::ToggleButton, "Task Mine").step();
+    show(&mut h, "Solutions");
+    until(&mut h, &page, "listed", &|h, _| row(h, "Solution Mine"));
+    h.click(Role::ToggleButton, "Solution Mine").step();
     until(&mut h, &page, "its tabs", &|h, _| h.query(Role::Tab, "Summary").is_some());
     h.click(Role::Tab, "Summary").step();
-    h.focus(Role::MultilineTextInput, "What needs to be done?");
+    h.focus(Role::MultilineTextInput, "What does this solution change?");
     h.type_text("My words");
     h.step();
     // Changed on disk meanwhile (the services' tests check the watcher reads it again)
-    let file = root.join(format!(".taskproxy/data/task-{id}.md"));
+    let file = root.join(format!(".taskproxy/data/solution-{id}.md"));
     let theirs = std::fs::read_to_string(&file).unwrap().replace("name: \"Mine\"", "name: \"Theirs\"");
     std::fs::write(&file, &theirs).unwrap();
     assert!(page.borrow().draft.as_ref().is_some_and(Draft::changed), "the edit is kept");
@@ -336,7 +336,7 @@ async fn a_file_changed_on_disk_while_edited_is_shown_as_a_conflict() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_item_is_edited_beside_its_preview_and_deleted_from_its_edit_dialog_after_asking() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, root) = project(dir.path()).await;
+    let (app, _root) = project(dir.path()).await;
     crate::layout::forget_markdown_view();
     let ours = under_a_solution(&app, "Ours").await;
     let task = call(&app, "tasks_new", json!({ "kind": "task", "name": "Mine", "filter": ours })).await;
@@ -363,10 +363,35 @@ async fn an_item_is_edited_beside_its_preview_and_deleted_from_its_edit_dialog_a
     assert!(cancel.max.x <= delete.min.x && delete.max.x < save.min.x, "Cancel, Delete Item, then Save");
     h.click(Role::Button, "Delete Item").step();
     h.pass_time(1.0).steps(2);
-    let file = root.join(format!(".taskproxy/data/task-{id}.md"));
-    assert!(file.exists(), "nothing deleted before it's answered");
+    let (app, item) = (app.clone(), json!({ "scope": "project", "id": id }));
+    assert_eq!(call(&app, "tasks_get", item.clone()).await["name"], "Mine", "nothing deleted before it's answered");
     h.click(Role::Button, "Delete").step();
     until(&mut h, &page, "deleted", &|h, _| !row(h, "Task Mine"));
+    assert!(taskproxy::commands::from_window(&app, crate::host::WINDOW, "tasks_get", Args::new(item).unwrap()).await.is_err());
+}
+
+/// Tasks that are files in the project's folder are said so, and made private once the person confirms it: the question
+/// names the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn tasks_in_the_projects_folder_are_made_private_after_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = project(dir.path()).await;
+    let ours = under_a_solution(&app, "Ours").await;
+    let tag = ours["tags"][0].as_str().unwrap();
+    let file = root.join(".taskproxy/data/task-abcdefghjk.md");
+    std::fs::write(&file, format!("---\nid: \"abcdefghjk\"\ntype: \"task\"\nname: \"Old one\"\ntags: [\"{tag}\"]\norder: \"zz\"\n---\n")).unwrap();
+    call(&app, "tasks_make_private", json!({})).await;
+    std::fs::write(&file, format!("---\nid: \"abcdefghjk\"\ntype: \"task\"\nname: \"Pulled again\"\ntags: [\"{tag}\"]\norder: \"zz\"\nupdated: \"2027-01-01T00:00:00Z\"\n---\n")).unwrap();
+    let (mut h, page) = harness(&app);
+    show(&mut h, "Tasks");
+    until(&mut h, &page, "listed", &|h, _| row(h, "Task Old one"));
+    h.click(Role::Button, "Make Tasks Private").step();
+    h.pass_time(1.0).steps(2);
+    let folder = format!("{}/.taskproxy/data", root.to_string_lossy().replace('\\', "/"));
+    assert!(h.tree().dump().contains(&folder), "{}", h.tree().dump());
+    assert!(file.exists(), "nothing moved before it's answered");
+    h.click(Role::Button, "Make Private").step();
+    until(&mut h, &page, "moved", &|h, _| h.query(Role::Button, "Make Tasks Private").is_none() && row(h, "Task Pulled again"));
     assert!(!file.exists());
 }
 
@@ -876,10 +901,32 @@ async fn the_screen_explains_the_flow_and_folds_it_away() {
     let (mut h, page) = harness(&app);
     let says = |h: &Harness<'_>, text: &str| h.tree().dump().contains(text);
     until(&mut h, &page, "the explanation", &|h, _| says(h, "Define the problem."));
-    assert!(says(&h, "only they add and update them") && says(&h, "isn't a way to assign work"));
+    assert!(says(&h, "only they see, add and update them") && says(&h, "isn't a way to assign work"));
     h.click(Role::Button, HOW_TITLE).step();
     h.step();
     assert!(!says(&h, "Define the problem."), "folded: {}", h.tree().dump());
+}
+
+/// A plugin that syncs the project says how it goes at the top, with its page about it and Sync Now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_syncing_the_project_says_how_it_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = project(dir.path()).await;
+    let (mut h, page) = harness(&app);
+    until(&mut h, &page, "listed", &|_, p| matches!(p.list, Some(Ok(_))) && !p.syncs_stale.load(Ordering::SeqCst));
+    assert!(h.query(Role::Button, "Sync Now").is_none());
+    let sync = |state: &str, running: bool| json!({ "id": "task-story", "name": "Task Story", "icon": "book-open", "running": running, "state": state, "text": "2 items need you.", "page": "sync", "params": { "key": "a" } });
+    page.borrow_mut().syncs = vec![sync("attention", false)];
+    h.step();
+    assert!(h.tree().dump().contains("2 items need you.") && h.tree().dump().contains("Needs You"));
+    assert!(h.query(Role::Button, "Sync Now").is_some());
+    h.click(Role::Button, "Open Task Story").step();
+    assert_eq!(page.borrow_mut().open_page.take().as_deref(), Some("/plugin/task-story/sync?key=a"));
+    page.borrow_mut().syncs = vec![sync("attention", true)];
+    h.step();
+    assert!(h.query(Role::Button, "Sync Now").is_none(), "not while it's syncing");
+    h.click(Role::RadioButton, "This Computer").steps(2);
+    assert!(h.query(Role::Button, "Open Task Story").is_none(), "it syncs the project's");
 }
 
 /// Of a long list, only the items near what's in view are drawn, and the one chosen wherever it is.

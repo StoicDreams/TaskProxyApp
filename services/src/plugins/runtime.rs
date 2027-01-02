@@ -3,7 +3,9 @@
 //! A plugin has no WASI and no Extism HTTP or file access. Its only way out is the `taskproxy_host` import, which
 //! takes one JSON request and returns `{"ok": ...}` or `{"error": "..."}`. [`CallContext::handle`] checks each request
 //! against the plugin's manifest, so a plugin only reaches the hosts, variables, and files it declared.
+use super::account::{self, AccountRequest};
 use super::manifest::PluginManifest;
+use crate::services::tasks::plugins::Change;
 use crate::prelude::*;
 use extism::{CompiledPlugin, Function, PTR, Plugin, PluginBuilder, UserData, Wasm};
 use std::time::Instant;
@@ -59,6 +61,17 @@ pub(crate) trait HttpSend: Send + Sync {
 pub(crate) trait AiSend: Send + Sync {
     /// What the model wrote following `instructions` with `text`, or why it can't, such as AI being off for plugins.
     fn write(&self, plugin: &str, instructions: &str, text: &str) -> Result<String, String>;
+}
+
+/// Task Proxy's own side of a call: the open project's items, and the services the user's account reaches, so tests can
+/// answer without either.
+pub(crate) trait AppSide: Send + Sync {
+    /// The items of the project at `root` (`tasksRead`).
+    fn tasks_read(&self, plugin: &str, root: &Path) -> Result<Value, String>;
+    /// Makes changes to them (`tasksWrite`).
+    fn tasks_write(&self, plugin: &str, root: &Path, changes: Vec<Change>) -> Result<Value, String>;
+    /// Sends a request already found to be one of the service's (`accountRequest`), signed in as the user.
+    fn account(&self, request: &AccountRequest) -> Result<HttpResponse, String>;
 }
 
 /// A call's 30 seconds of WebAssembly time: the time since it started, less the time spent waiting on what it asked
@@ -196,6 +209,15 @@ enum HostRequest {
         instructions: String,
         text: String,
     },
+    /// Since the spec added tasks.
+    TasksRead,
+    TasksWrite {
+        changes: Vec<Change>,
+    },
+    /// Since the spec added the user's account.
+    AccountRequest {
+        request: AccountRequest,
+    },
 }
 
 /// A plugin's own storage, kept in memory and saved encrypted after a call changes it.
@@ -219,6 +241,7 @@ pub(crate) struct CallContext {
     pub selected_repo: Option<String>,
     pub http: Arc<dyn HttpSend>,
     pub ai: Arc<dyn AiSend>,
+    pub app: Arc<dyn AppSide>,
     /// The call's WebAssembly time, which waiting on HTTP and AI doesn't count toward.
     pub budget: Arc<Budget>,
 }
@@ -229,6 +252,17 @@ pub(crate) fn plugin_project_folder(id: &str) -> String {
 }
 
 impl CallContext {
+    /// The project whose items a plugin may `read` or `write`.
+    fn tasks_root(&self, permission: &str) -> Result<&Path, String> {
+        if !self.manifest.allows_tasks(permission) {
+            return Err(format!("{} did not ask to {} the project's problems, solutions and tasks.", self.manifest.name, permission));
+        }
+        if self.budget.out_of_time() {
+            return Err(String::from("The call has taken too long."));
+        }
+        self.project_root.as_deref().ok_or_else(|| String::from("No project is open."))
+    }
+
     /// Answers one host request, as `{"ok": ...}` or `{"error": "..."}`.
     pub fn handle(&self, request: &[u8]) -> Vec<u8> {
         let answer = serde_json::from_slice::<HostRequest>(request)
@@ -357,6 +391,25 @@ impl CallContext {
                     .budget
                     .waiting(|| self.ai.write(&self.manifest.name, &instructions, &text))?;
                 Ok(Value::String(written))
+            }
+            HostRequest::TasksRead => {
+                let root = self.tasks_root("read")?;
+                self.budget.waiting(|| self.app.tasks_read(&self.manifest.id, root))
+            }
+            HostRequest::TasksWrite { changes } => {
+                let root = self.tasks_root("write")?;
+                self.budget.waiting(|| self.app.tasks_write(&self.manifest.id, root, changes))
+            }
+            HostRequest::AccountRequest { request } => {
+                if !self.manifest.allows_account(&request.service) {
+                    return Err(format!("{} did not ask to use {} with your account.", self.manifest.name, request.service));
+                }
+                account::check(&request)?;
+                if self.budget.out_of_time() {
+                    return Err(String::from("The call has taken too long."));
+                }
+                let response = self.budget.waiting(|| self.app.account(&request))?;
+                serde_json::to_value(response).map_err(|err| err.to_string())
             }
         }
     }
@@ -770,6 +823,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// Stands in for Task Proxy: what it was asked, in order.
+    #[derive(Default)]
+    pub(crate) struct FakeApp(pub Mutex<Vec<String>>);
+
+    impl AppSide for FakeApp {
+        fn tasks_read(&self, plugin: &str, root: &Path) -> Result<Value, String> {
+            self.0.lock().unwrap().push(format!("read {plugin} {}", root.display()));
+            Ok(json!({ "items": [] }))
+        }
+
+        fn tasks_write(&self, plugin: &str, _root: &Path, changes: Vec<Change>) -> Result<Value, String> {
+            self.0.lock().unwrap().push(format!("write {plugin} {}", changes.len()));
+            Ok(json!([]))
+        }
+
+        fn account(&self, request: &AccountRequest) -> Result<HttpResponse, String> {
+            self.0.lock().unwrap().push(format!("{} {}", request.method, request.path));
+            Ok(HttpResponse { status: 200, body: String::from("{}"), location: None })
+        }
+    }
+
     /// A context for `manifest`, in a temp project with no repo, to answer host requests directly.
     fn context_for(manifest: &str, project: Option<PathBuf>, http: Arc<dyn HttpSend>) -> CallContext {
         CallContext {
@@ -781,12 +855,37 @@ pub(crate) mod tests {
             selected_repo: None,
             http,
             ai: Arc::new(FakeAi),
+            app: Arc::new(FakeApp::default()),
             budget: Arc::default(),
         }
     }
 
     fn answer(context: &CallContext, request: Value) -> Value {
         serde_json::from_slice(&context.handle(request.to_string().as_bytes())).unwrap()
+    }
+
+    /// The project's items and the user's account are reached only by a plugin that asked for them, and the account only
+    /// for the addresses of the service it asked for.
+    #[test]
+    fn items_and_the_account_are_reached_only_when_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let change = json!({ "op": "tasksWrite", "changes": [{ "op": "delete", "id": "p1", "version": "1" }] });
+        let ask = |path: &str| json!({ "op": "accountRequest", "request": { "service": "task-story", "method": "GET", "path": path } });
+        let plain = context_for(TEST_MANIFEST, Some(dir.path().to_path_buf()), Arc::new(FakeHttp(Mutex::default())));
+        for request in [json!({ "op": "tasksRead" }), change.clone(), ask("sync")] {
+            assert!(answer(&plain, request)["error"].as_str().unwrap().contains("did not ask"));
+        }
+        let mut manifest: Value = serde_json::from_str(TEST_MANIFEST).unwrap();
+        manifest["permissions"]["tasks"] = json!(["read"]);
+        manifest["permissions"]["account"] = json!(["task-story"]);
+        let app = Arc::new(FakeApp::default());
+        let mut context = context_for(&manifest.to_string(), Some(dir.path().to_path_buf()), Arc::new(FakeHttp(Mutex::default())));
+        context.app = app.clone();
+        assert_eq!(answer(&context, json!({ "op": "tasksRead" })), json!({ "ok": { "items": [] } }));
+        assert!(answer(&context, change)["error"].as_str().unwrap().contains("did not ask to write"));
+        assert_eq!(answer(&context, ask("sync")), json!({ "ok": { "status": 200, "body": "{}" } }));
+        assert!(answer(&context, ask("../app/account"))["error"].is_string());
+        assert_eq!(*app.0.lock().unwrap(), [format!("read test {}", dir.path().display()), String::from("GET sync")]);
     }
 
     struct Setup {
@@ -815,6 +914,7 @@ pub(crate) mod tests {
             selected_repo: Some(String::new()),
             http: http.clone(),
             ai: Arc::new(FakeAi),
+            app: Arc::new(FakeApp::default()),
             budget: Arc::default(),
         });
         Setup {
@@ -837,6 +937,7 @@ pub(crate) mod tests {
                 selected_repo: self.selected_repo.clone(),
                 http: self.http.clone(),
                 ai: self.ai.clone(),
+                app: self.app.clone(),
                 budget: Arc::default(),
             }
         }

@@ -55,6 +55,19 @@ pub fn permissions(manifest: &Value) -> Vec<String> {
             other => other.to_string(),
         });
     }
+    for tasks in p["tasks"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        out.push(match tasks {
+            "read" => String::from("Read the open project's problems, solutions, stories and your tasks"),
+            "write" => String::from("Add, change, publish and delete them"),
+            other => other.to_string(),
+        });
+    }
+    for service in p["account"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        out.push(match service {
+            "task-story" => String::from("Use Task Story as you, with your Stoic Dreams sign-in, which it never sees"),
+            other => other.to_string(),
+        });
+    }
     out.push(format!("Save its own data, and files in the open project's .taskproxy/plugins/{} folder", manifest["id"].as_str().unwrap_or_default()));
     out
 }
@@ -1194,6 +1207,12 @@ mod tests {
             "Read its settings: Token",
             "Read the current branch",
             "Save its own data, and files in the open project's .taskproxy/plugins/jira folder",
+        ]);
+        let manifest = json!({ "id": "story", "permissions": { "tasks": ["read", "write"], "account": ["task-story"] } });
+        assert_eq!(permissions(&manifest)[..3], [
+            "Read the open project's problems, solutions, stories and your tasks",
+            "Add, change, publish and delete them",
+            "Use Task Story as you, with your Stoic Dreams sign-in, which it never sees",
         ]);
         let manifest = json!({ "id": "github", "permissions": { "git": ["remotes", "commitMessage"], "ai": ["write"] } });
         assert_eq!(permissions(&manifest), vec![

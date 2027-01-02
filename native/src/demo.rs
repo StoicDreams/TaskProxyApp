@@ -818,6 +818,35 @@ pub const TDX_TICKETS: [(u64, &str); 3] = [
     (48177, "Add a Deals link to the storefront's menu"),
 ];
 
+/// The Task Story plugin shown in `app`, with its demo's screens: a project connected, and a solution changed in both
+/// places to choose from.
+pub fn show_task_story(app: &taskproxy::app::AppCtx) -> Result<(), String> {
+    let manifest = plugin_file("task-story", "plugin.json")?;
+    let screens = plugin_screens("task-story", &["connect", "preview", "synced", "sync", "item", "item-chosen"])?;
+    // (Which shows on its Sync page: one to choose, or all in step once connecting started)
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (render_screens, render_started) = (screens.clone(), started.clone());
+    let render = move |_: &str, page: &str, params: &serde_json::Value| {
+        let name = match page {
+            "connect" if params["where"].is_string() => "preview",
+            "sync" if render_started.load(std::sync::atomic::Ordering::SeqCst) => "synced",
+            other => other,
+        };
+        render_screens.get(name).cloned().unwrap_or(serde_json::Value::Null)
+    };
+    let action = move |_: &str, request: &serde_json::Value| match request["action"].as_str().unwrap_or_default() {
+        "preview" => serde_json::json!({ "navigate": { "page": "connect", "params": { "where": request["form"]["where"] } } }),
+        "start" => {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+            serde_json::json!({ "navigate": { "page": "sync" } })
+        }
+        "open-item" => serde_json::json!({ "navigate": { "page": "item", "params": request["params"] } }),
+        "keep" => serde_json::json!({ "ui": screens["item-chosen"] }),
+        _ => serde_json::json!({}),
+    };
+    show_plugin(app, manifest, render, action, |_| Vec::new())
+}
+
 /// The TeamDynamix plugin shown in `app` (its manifest from TaskProxyPlugins), answering in place of running it:
 /// `TDX_TICKETS` as the user's open tickets, the statuses a ticket can move to, and a commit's note or time logged
 /// taken as done. Nothing reaches a TeamDynamix server.

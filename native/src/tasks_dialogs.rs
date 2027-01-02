@@ -349,7 +349,7 @@ fn publish_ui(ui: &mut Ui, page: &mut TasksPage, id: &str, preview: &Option<Resu
                 crate::widgets::alert(ui, err, "danger", false);
             }
             Some(Ok(preview)) => {
-                ui.wrapped_label("Publishing writes one story holding the problem and its solutions, and removes their files (git history keeps them). Stories can't be edited.");
+                ui.wrapped_label("Publishing writes one story holding the problem and its solutions, and removes them and their tasks (git history keeps the problem's and solutions' files; tasks are private, so none of them is kept). Stories can't be edited.");
                 ui.horizontal_wrapped(|ui| {
                     crate::widgets::badge(ui, "Implemented", "success");
                     ui.label(&names_of(&preview["implemented"]));

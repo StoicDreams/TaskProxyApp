@@ -48,6 +48,12 @@ pub(crate) struct Permissions {
     /// What the plugin may do with the user's AI provider: `write` (`aiWrite`), since the spec added AI writing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ai: Vec<String>,
+    /// What the plugin may do with the open project's problems, solutions and tasks: `read` and `write`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<String>,
+    /// The services it may use signed in as the user, such as `task-story` (`account.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -96,6 +102,7 @@ pub(crate) struct PluginPage {
 
 pub(crate) const GIT_PERMISSIONS: [&str; 4] = ["currentBranch", "createBranch", "remotes", "commitMessage"];
 pub(crate) const AI_PERMISSIONS: [&str; 1] = ["write"];
+pub(crate) const TASKS_PERMISSIONS: [&str; 2] = ["read", "write"];
 
 /// Lowercase letters, digits, and dashes, starting with a letter, as used in folder names and routes.
 pub(crate) fn is_slug(text: &str) -> bool {
@@ -204,6 +211,12 @@ impl PluginManifest {
         {
             return Err(format!("The AI permission '{}' is not known.", ai));
         }
+        if let Some(tasks) = self.permissions.tasks.iter().find(|tasks| !TASKS_PERMISSIONS.contains(&tasks.as_str())) {
+            return Err(format!("The tasks permission '{}' is not known.", tasks));
+        }
+        if let Some(service) = self.permissions.account.iter().find(|service| !super::account::is_service(service)) {
+            return Err(format!("The account permission '{}' is not known.", service));
+        }
         if let Some(page) = self.pages.iter().find(|page| !is_slug(&page.id)) {
             return Err(format!("The page id '{}' is not valid.", page.id));
         }
@@ -241,6 +254,14 @@ impl PluginManifest {
 
     pub fn allows_ai(&self, permission: &str) -> bool {
         self.permissions.ai.iter().any(|ai| ai == permission)
+    }
+
+    pub fn allows_tasks(&self, permission: &str) -> bool {
+        self.permissions.tasks.iter().any(|tasks| tasks == permission)
+    }
+
+    pub fn allows_account(&self, service: &str) -> bool {
+        self.permissions.account.iter().any(|account| account == service)
     }
 
     pub fn contributes(&self, point: &str) -> bool {

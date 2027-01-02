@@ -2036,7 +2036,12 @@ impl Shell {
                 }
             }
             Some(NativePage::Databases) => self.databases.ui(ui),
-            Some(NativePage::Tasks) => self.tasks.ui(ui),
+            Some(NativePage::Tasks) => {
+                self.tasks.ui(ui);
+                if let Some(url) = self.tasks.open_page.take() {
+                    self.go(&url);
+                }
+            }
             Some(NativePage::Tests) => {
                 self.tests.ui(ui);
                 // A file's line (a failure's, or the first a file's coverage missed) opened in Files
@@ -2120,6 +2125,9 @@ impl Shell {
             }
             Some(NativePage::Nav) => self.nav_manager.ui(ui),
             Some(NativePage::Plugin) => {
+                if let Some(plugin) = self.plugin_nav.take_synced() {
+                    self.plugin_page.synced(&plugin);
+                }
                 let asks = self.plugin_page.ui(ui, &mut self.plugins);
                 for (text, variant) in asks.alerts {
                     self.alert(text, variant);
