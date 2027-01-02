@@ -26,7 +26,7 @@ pub mod ollama;
 pub(crate) mod page_export;
 pub mod page_document;
 pub mod page_format;
-pub(crate) mod page_import;
+pub mod page_import;
 pub mod page_media;
 pub mod page_requests;
 pub mod databases;

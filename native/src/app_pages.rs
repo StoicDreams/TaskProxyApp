@@ -422,8 +422,8 @@ mod tests {
         assert!(tree.contains("Variables in a script"), "a titled block shows its title: {tree}");
     }
 
-    /// The page guide shows what it teaches as a page draws it: an emoji by name, a task's box, a callout, and a tab
-    /// set inside its tab.
+    /// The page guide shows what it teaches as a page draws it: an emoji by name, a task's box, a callout, and tab
+    /// sets inside its tab, across the top and down the side.
     #[test]
     fn the_page_guide_shows_what_it_teaches() {
         let (app, _dir) = app();
@@ -437,6 +437,28 @@ mod tests {
         assert!(tree.contains("CheckBox"), "a task's box: {tree}");
         assert!(tree.contains("Warning") && !tree.contains("Shows as:\n> [!WARNING]"), "a callout: {tree}");
         assert!(h.query(Role::Tab, "Linux").is_some(), "a tab set in a tab: {tree}");
+        let (first, second) = (h.get(Role::ToggleButton, "Build").rect, h.get(Role::ToggleButton, "Test").rect);
+        assert!(second.min.y >= first.max.y, "vertical tabs, one under the other: {first:?} {second:?}");
+        h.click(Role::ToggleButton, "Test").steps(3);
+        assert!(h.tree().dump().contains("Then run its tests."), "the tab chosen shows");
+    }
+
+    /// The page guide's split showing one side at a time has a button named for the other, which switches to it, however
+    /// wide the page.
+    #[test]
+    fn the_page_guide_shows_a_split_switched_by_its_side_button() {
+        let (app, _dir) = app();
+        let mut h = Harness::new(move |ui| {
+            help_ui(ui, &app, "d/help/page_guide.md", false);
+        });
+        h.set_size(fabric_ui::vec2(1400.0, 8000.0)).step();
+        h.click(Role::Tab, "Layout").steps(3);
+        let shows = |h: &Harness, text: &str| h.query(Role::Paragraph, text).is_some();
+        assert!(shows(&h, "The script's steps.") && !shows(&h, "What it printed."), "{}", h.tree().dump());
+        h.click(Role::Button, "Output").steps(3);
+        assert!(shows(&h, "What it printed.") && !shows(&h, "The script's steps."));
+        h.click(Role::Button, "Script").steps(3);
+        assert!(shows(&h, "The script's steps."));
     }
 
     /// About draws as a page of text: its title for the header, its headings and text, and its links clicked.

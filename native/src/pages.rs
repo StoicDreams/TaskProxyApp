@@ -28,6 +28,8 @@ mod block_actions;
 mod convert;
 #[path = "page_inputs.rs"]
 mod inputs;
+#[path = "page_links.rs"]
+pub(crate) mod links;
 #[path = "page_queries.rs"]
 mod queries;
 #[path = "page_requests.rs"]
@@ -760,6 +762,8 @@ pub struct Pages {
     pub follow: Option<String>,
     /// A page's segment to scroll to once it shows (Search's result): the page's id, and the segment.
     pub reveal: Option<(String, usize)>,
+    /// The heading a link followed named, and its page's id: scrolled to once that page shows.
+    heading: Option<(String, String)>,
     /// What a search result found on a page, marked in its segment until the page is edited, another result opens, or
     /// Escape (`Shell::clear_found`).
     pub found: Option<PageFound>,
@@ -910,6 +914,7 @@ impl Pages {
             editing_title: false,
             follow: None,
             reveal: None,
+            heading: None,
             found: None,
             focus_segment: None,
             focus_after: None,
@@ -1006,6 +1011,7 @@ impl Pages {
         self.refill_previews();
         self.input_files = inputs::Files::default();
         self.asked = Some(id.to_string());
+        self.heading.take_if(|(page, _)| page != id);
         self.editing.clear();
         self.field_ids.clear();
         self.deleted = None;
@@ -1747,15 +1753,6 @@ impl Pages {
     }
 
 
-    /// Follows a link in the page: one of the app's pages (`/...`) in the app, a website in the browser.
-    fn link(&mut self, url: &str) {
-        if url.starts_with('/') {
-            self.follow = Some(url.to_string());
-        } else if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
-            self.call("open_url", json!({ "url": url }), |result| result.err().map(|err| Incoming::Note(err, "danger")));
-        }
-    }
-
     /// Runs a page's script, with its values filled in by the services.
     fn run(&mut self, script: &str, language: ScriptLanguage, before: &str, index: usize) {
         // Page scripts come from the repository, so a project not trusted yet is asked about first (on another
@@ -2008,6 +2005,7 @@ impl Pages {
             ui.weak(if self.asked.is_some() { "Reading the page…" } else { "Choose a page." });
             return;
         }
+        self.show_heading();
         // Ctrl+S (Cmd+S on macOS) saves, as Save does
         if self.keys && ui.action("save") {
             if self.changed() {
@@ -2534,8 +2532,11 @@ impl Pages {
             }
             // Headings bold in the theme's heading font and the text's colour, never with the theme's heading mark
             // (Erik, 2026-12-06: text is black or white, never a decorative colour such as a pink heading)
+            // (Its `{PLACEHOLDERS}` filled and its links followed, as the prose of any other segment)
             1..=6 => {
-                crate::webui_md::markdown_ui(ui, &segment);
+                let key = format!("page:{}#{at}", l.id);
+                let filled = self.filled(&segment);
+                self.prose_ui(ui, &key, &segment, &filled);
                 return;
             }
             _ => {}
@@ -2562,7 +2563,9 @@ impl Pages {
     /// Prose of the page drawn as `filled` has it: a link clicked in it followed, and a task's box clicked noted
     /// (`ticked`) by the text it's written in, `prose`.
     fn prose_ui(&mut self, ui: &mut Ui, key: &str, prose: &str, filled: &str) {
-        let (link, ticked) = crate::webui_md::with_tasks(|| crate::webui_md::prose_ui(ui, key, filled, crate::webui_md::Reading::WEB));
+        let base = links::base_of(&format!(".taskproxy/pages/{}.md", self.loaded_id().unwrap_or_default()));
+        let reading = crate::webui_md::Reading { base: Some(&base), ..crate::webui_md::Reading::WEB };
+        let (link, ticked) = crate::webui_md::with_tasks(|| crate::webui_md::prose_ui(ui, key, filled, reading));
         if let Some(ticked) = ticked {
             self.ticked = Some((prose.as_ptr() as usize, ticked.task));
         }
@@ -3438,6 +3441,27 @@ mod tests {
 
     fn segments(pages: &Rc<RefCell<Pages>>) -> Vec<String> {
         pages.borrow().loaded.as_ref().unwrap().now.segments.clone()
+    }
+
+    /// A page's links to other pages, screens and headings are followed, in a heading too, and a heading's
+    /// `{PLACEHOLDERS}` are filled (2027-01-02: only links to the web were links, the rest showing as plain text).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pages_links_inside_the_project_are_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let segments = ["Open [Settings](/settings), [the guide](../../docs/guide.md) or [Install](#install-it).", "## See [Logs](/logs) for {VERSION}", "### Install it\nRun it."];
+        let (pages, mut harness) = drawn_page(app, &segments, &segments);
+        pages.borrow_mut().set_value("Version", "2.1.0");
+        harness.steps(2);
+        assert!(harness.tree().dump().contains("for 2.1.0"), "{}", harness.tree().dump());
+        for (link, to) in [("Settings", "/settings"), ("Logs", "/logs"), ("the guide", "/files")] {
+            harness.click(Role::Link, link).step();
+            assert_eq!(pages.borrow_mut().follow.take().as_deref(), Some(to), "{link}");
+        }
+        harness.click(Role::Link, "Install");
+        pages.borrow_mut().show_heading();
+        assert_eq!(pages.borrow().follow, None, "a heading of this page stays on it");
+        assert!(pages.borrow().heading.is_none(), "scrolled to");
     }
 
     /// A segment's Delete takes it out of the page (2026-12-06: clicking it did nothing, since the segment was taken

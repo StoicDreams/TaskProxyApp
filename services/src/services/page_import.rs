@@ -244,7 +244,8 @@ struct Links<'a> {
     pages: &'a HashMap<String, String>,
 }
 
-fn percent_decode(text: &str) -> String {
+/// `text` with its `%20`s and the like read, as a link's address has them; as written when that isn't text.
+pub fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

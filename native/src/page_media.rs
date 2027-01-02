@@ -392,7 +392,10 @@ impl PageMedia {
         let link = match self.includes.get(&path).and_then(|i| i.text.as_ref()) {
             // (Drawn from what's kept, never a copy of it each frame: a file included can be a megabyte)
             Some(Ok(text)) => {
-                let (link, task) = crate::webui_md::with_tasks(|| crate::webui_md::prose_ui(ui, &format!("{key}#{path}"), text, crate::webui_md::Reading::WEB));
+                // (Its links are from its own folder)
+                let base = crate::pages::links::base_of(&path);
+                let reading = crate::webui_md::Reading { base: Some(&base), ..crate::webui_md::Reading::WEB };
+                let (link, task) = crate::webui_md::with_tasks(|| crate::webui_md::prose_ui(ui, &format!("{key}#{path}"), text, reading));
                 ticked = task;
                 link
             }
@@ -1287,7 +1290,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join("docs")).unwrap();
-        std::fs::write(root.join("docs/steps.md"), "## Shared Steps\r\n\r\nRun the tests.\r\n").unwrap();
+        std::fs::write(root.join("docs/steps.md"), "## Shared Steps\r\n\r\nRun the tests. See [more](more.md).\r\n").unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let played = taskproxy::os::play(&app);
         played.answer("https://cdn.myfi.ws/d/content/test-guide.md", 200, b"## Test Guide\n\nEvery test passes every time.".to_vec());
@@ -1313,6 +1316,7 @@ mod tests {
         .await
         .unwrap_or_else(|_| panic!("both included: {}", h.tree().dump()));
         let tree = h.tree().dump();
+        assert!(h.query(Role::Link, "more").is_some(), "its links to files are links: {tree}");
         assert!(tree.contains("Run the tests.") && tree.contains("Every test passes every time."), "{tree}");
         assert!(tree.contains("This include block needs a src:"), "a web address elsewhere isn't read: {tree}");
 

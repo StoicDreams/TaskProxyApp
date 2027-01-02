@@ -23,6 +23,7 @@ A page is a list of segments. Each one is a heading, a line break, or a **segmen
 - **Changed on disk**: A page's file can change while it's shown (a pull, an editor, another computer). Shown the change, the page follows it, keeping yours. Saving over a change it hasn't shown yet doesn't write over it: an alert under the top bar says the file changed, and your changes stay until you choose. **Reload** (at the left, asked first) reads the page again, dropping your changes; **Save Anyway** (at the right) writes the page as it is now over it.
 - **Files changed since**: When a page names files of the project (in code, links or paths) that git shows changed after the page last did, a warning above the page names them. Edit and save what's no longer right (**Suggest an Edit** has AI read what changed in those files since the page last did, and draft the page's update to check and save, or revert), or click **It's Still Right**, which notes `checked:` with the day in the page's front matter: the page has changed after them, so the warning goes, and goes for the team once that's committed. A file that changes with every release (a `Cargo.toml` whose version is raised each time) brings it back after each one.
 - **Write with AI**: With AI on for pages (Settings, **AI**), **Write with AI** in the top bar rewrites the whole page from what you ask, and the one in a segment's editor writes that segment. Check the draft, then save or revert it.
+- **Import**: Choose **Import** in the top bar to bring a file of the project into this page. **Markdown File** adds its content before or after the page's own, its links still leading where they did. **API Description** adds a request for each operation of an OpenAPI or Swagger file (see **Requests**, under **Scripts & Variables**). The file itself isn't changed. Save the page to keep what was added. To bring in a whole folder of markdown as pages, use Settings' **Import** tab.
 - **Export**: Choose **Export** in the top bar to save the page as a file, or copy it, as a PDF, a web page (HTML), Markdown without Task Proxy's components, the page's own Web UI Markdown file, or plain text. A copied PDF pastes as a file; copied HTML pastes formatted. Variables are exported as their `{NAME}`, never their values.
 
 **Pages side by side**
@@ -45,11 +46,38 @@ A page is a list of segments. Each one is a heading, a line break, or a **segmen
 - **Size and posters**: Settings after the address set a picture's or video's largest width, and the picture a video shows until it plays: `![Chart](chart.png "width: 960")`, `![Demo](demo.mp4 "poster: demo.jpg")`. Without a poster, a picture of the same name ending `.jpg` beside the video is used when there is one.
 - **Galleries**: Pictures and videos on lines next to each other, with no blank line between them, show as a gallery of thumbnails 200 points wide (or each one's `width`). The name in `[ ]` is the caption under each; a pasted picture has none until you change its name. Click one to open it larger, then go through the rest with **Previous** and **Next**, or the Left and Right keys.
 
+~~~md:A gallery, its thumbnails 300 points wide
+![Before](../media/before.png "width: 300")
+![After](../media/after.png "width: 300")
+~~~
+
 **Pages**
 
 - **New Page**: Choose **New Page** from the **Page** menu in the top bar to add a page after this one, click **New Page** at the bottom of the navigation to add one at the end, or right-click a page or folder in the navigation.
 - **Rename and delete**: The **Page** menu and a page's right-click menu in the navigation rename the page (its link and its title) or delete it. A deleted page's file goes to the system's trash, where it can be restored.
 - **Move**: Right-click a page or folder in the navigation and choose **Move Up** or **Move Down**, or choose **Manage Navigation** to drag pages into and out of folders.
+
+**The page's file**
+
+A page is a markdown file, `.taskproxy/pages/` and its id, so you can also write one in any editor, or have an AI agent write it. It starts with front matter between `---` lines, and a `<!-- segment -->` line goes between segments.
+
+````md:A page's file
+---
+title: "Deploy"
+subtitle: "From a branch to production"
+Version: "1.0.0"
+---
+
+## Before you start
+
+<!-- segment -->
+
+Check the pipeline is green.
+````
+
+- `title` and `subtitle` are the page's own, shown at the top of the window.
+- `runbook: "true"` makes the page a runbook, and `checked:` is the day someone said it's still right.
+- Any other name is a Page variable with that value: above, `Version` fills an input, a script's `$Version` and `{VERSION}` in text until it's changed on the page.
 
 Content that is not a heading or line break is kept in a segment. When a page opens, any loose content is wrapped in a segment that runs until the next heading, line break, or segment.
 
@@ -69,6 +97,18 @@ Segments are written in markdown. Each line shows as a line of its own, as Web U
 | `:rocket:` | :rocket: (an emoji, by name) |
 | `\*not italic\*` | \*not italic\* |
 | `line<br>break` | line<br>break |
+
+**Links** go to websites, and inside the project too. A file's address is from the page's own file in `.taskproxy/pages`, so it works in a repository as well.
+
+| Write | To open |
+| --- | --- |
+| `[Setup](its-id.md)` | another page, by its file's name in `.taskproxy/pages` |
+| `[Settings](/settings)` | a screen of Task Proxy |
+| `[Guide](../../docs/guide.md)` | a file of the project, in Files |
+| `[Install](#install)` | a heading on this page: its words in lower case, a `-` for each space |
+| `[Mail us](mailto:team@example.com)` | a new message in your mail app |
+
+A heading goes after another page's address too: `[Install](its-id.md#install)`. Put an address with spaces between `<` and `>`.
 
 **Headings** start with one to six `#` and a space (the smallest shown here, so this help keeps its outline).
 
@@ -174,7 +214,7 @@ The team's status page: check it's green before deploying.
 ```
 ````
 
-An address without `https://` is taken as https, and `localhost` as http, with its port before the height: `web:localhost:3000:80vh`. For a local site on https, write the `https://`; on Linux its development certificate needn't be trusted first, when the site is on this computer itself (`localhost`, a name ending in `.localhost`, or `127.0.0.1`). Every other site's certificate must be trusted. In a project not trusted, the website waits for **Load Website** (see **Editing Pages**).
+(A `taskproxy-website` block, with `url:` and `height:` lines, is the older way to write one, and still works.) An address without `https://` is taken as https, and `localhost` as http, with its port before the height: `web:localhost:3000:80vh`. For a local site on https, write the `https://`; on Linux its development certificate needn't be trusted first, when the site is on this computer itself (`localhost`, a name ending in `.localhost`, or `127.0.0.1`). Every other site's certificate must be trusted. In a project not trusted, the website waits for **Load Website** (see **Editing Pages**).
 
 Sites that draw with WebGL work, games that draw in the background included. On Linux, those need a WebKitGTK that has its graphics process, as current distributions' do, and `WEBKIT_DISABLE_DMABUF_RENDERER` not set.
 
@@ -188,7 +228,7 @@ A login is offered only at the exact address it was saved for: `https://localhos
 
 **Comments** (`<!-- like this -->`) don't show, except those that make tabs (below) and layout components (see **Layout**). Other HTML tags show only the text inside them (see **HTML & Components**).
 
-**Tabs** show parts of a segment one at a time. Each tab starts with a `<!-- tab: Name -->` line, between `<!-- tabs -->` and `<!-- /tabs -->` (`<!-- tabs: side -->` puts the tabs down the side). A tab with `(os: windows)`, `(os: macos)` or `(os: linux)` after its name opens on that computer, and the tab you choose is kept for the page. Code in a tab runs as any other.
+**Tabs** show parts of a segment one at a time. Each tab starts with a `<!-- tab: Name -->` line, between `<!-- tabs -->` and `<!-- /tabs -->`. A tab with `(os: windows)`, `(os: macos)` or `(os: linux)` after its name opens on that computer, and the tab you choose is kept for the page. Code in a tab runs as any other.
 
 ```md:Tabs
 <!-- tabs -->
@@ -206,6 +246,30 @@ Shows as:
 Install with winget.
 <!-- tab: Linux (os: linux) -->
 Install with your package manager.
+<!-- /tabs -->
+
+**Vertical tabs** go down the left side, which suits many tabs or long names. Start them with `<!-- tabs: side -->` in place of `<!-- tabs -->`; the rest is the same.
+
+```md:Vertical Tabs
+<!-- tabs: side -->
+<!-- tab: Build -->
+Build the project first.
+<!-- tab: Test -->
+Then run its tests.
+<!-- tab: Publish -->
+Publish once they pass.
+<!-- /tabs -->
+```
+
+Shows as:
+
+<!-- tabs: side -->
+<!-- tab: Build -->
+Build the project first.
+<!-- tab: Test -->
+Then run its tests.
+<!-- tab: Publish -->
+Publish once they pass.
 <!-- /tabs -->
 
 Inputs and included files work only in a project's pages, so their examples here are code only.
@@ -244,7 +308,27 @@ Shows as:
 Deploys go out at night.
 <!-- /split -->
 
-Options go after `split:`, separated by commas: `vertical` puts one pane above the other, `single` shows one pane at a time always, a share such as `30%` sets the first pane's size, and a height such as `400px` fixes the split's height (otherwise it fits the taller pane, up to 600 points). For example `<!-- split: vertical, 30% -->`.
+**Split, one side at a time**: `<!-- split: single -->` always shows one pane, however wide the page is, with a button down its side named for the other pane. Click the button to switch to it.
+
+```md:A split showing one side
+<!-- split: single -->
+<!-- pane: Script -->
+The script's steps.
+<!-- pane: Output -->
+What it printed.
+<!-- /split -->
+```
+
+Shows as (click **Output** at its side):
+
+<!-- split: single -->
+<!-- pane: Script -->
+The script's steps.
+<!-- pane: Output -->
+What it printed.
+<!-- /split -->
+
+Options go after `split:`, separated by commas: `vertical` puts one pane above the other, `single` shows one pane at a time, a share such as `30%` sets the first pane's size, and a height such as `400px` fixes the split's height (otherwise it fits the taller pane, up to 600 points). For example `<!-- split: vertical, 30% -->`.
 
 **Columns**: side by side, as many as fit, the rest wrapping below on a narrow page. Each column after the first starts with `<!-- column -->`; `<!-- columns: 2 -->` puts at most two side by side.
 
@@ -336,19 +420,36 @@ git checkout $Branch
 
 **Variables in text**: Write a variable's name in capitals with underscores, inside curly braces, to show its value in the page. For example, `{MY_VARIABLE}` shows the value of `my_variable`.
 
-**Asking for values**: An input sets a Page variable where the page uses it, so a page reads as steps: fill this in, then run that. It shows as `Version: field` on one line: the field starts 10 characters wide and grows as you type, moving under its label only once it's too wide for the rest of the line. Text typed into this input replaces the default in `$Version = '1.0.0'`. `kind` is `text` (the default), `message` (several lines, the field under its label at the page's width), `choice` with `options: a, b, c`, or `file` with `filter: *.ps1` (a file of the project, chosen from those the filter finds, with a field to narrow them when there are many; the one chosen shows as a chip, removed with its ×). The **Variables** tool shows the value under **Page**.
+**Asking for values**: An input sets a Page variable where the page uses it, so a page reads as steps: fill this in, then run that. It shows as `Version: field` on one line: the field starts 10 characters wide and grows as you type, moving under its label only once it's too wide for the rest of the line. Text typed into this input replaces the default in `$Version = '1.0.0'`. `kind` is `text` (the default), `message` (several lines, the field under its label at the page's width), `choice` with `options: a, b, c`, or `file` with `filter: *.ps1` (a file of the project, chosen from those the filter finds, with a field to narrow them when there are many; the one chosen shows as a chip, removed with its ×). The **Variables** tool shows the value under **Page**. A value in the page's front matter (see **The page's file**, under **Editing Pages**) is what an input starts with.
 
-~~~md:An input for a script
+~~~md:Inputs for a script
 ```taskproxy-input
 variable: Version
 label: Version
-kind: text
+```
+
+```taskproxy-input
+variable: Target
+label: Deploy to
+kind: choice
+options: dev, staging, prod
+```
+
+```taskproxy-input
+variable: Notes
+label: What changed
+kind: message
+```
+
+```taskproxy-input
+variable: Script
+label: Script
+kind: file
+filter: *.ps1
 ```
 ~~~
 
 **Requests**: A `taskproxy-request` block calls a web API from the page. Write the method and address, then headers a line each, then a blank line and the body. `{NAME}` is filled from the Page, Project or Global variable of that name (`{API_URL}` finds `apiUrl` too), so the active environment chooses Dev or Prod. The block shows the request as it'll be sent, with secrets partly hidden; **Send Request** sends it from this computer and shows the answer under it: its status, time and size, its headers, and its body: JSON as a tree that folds (**Tree**, or **Raw** as it came), a picture shown. The last answer of each block is kept with the project on this computer (the newest 40, long bodies cut), so it's there after a restart until it's sent again. `@save NAME = where` lines before the request keep a value from the answer as a Page variable for the next request or script: a JSON path such as `data.items[0].id`, or `header:Location`. A block can also be a `curl` command pasted as it is (from a browser's developer tools, say), and **Copy as curl** and **Copy as PowerShell** copy a block for sharing, its secrets as hidden as shown. Requests are sent only in a trusted project, as scripts run: **Send** asks you to trust it first where it isn't, then sends. To start from an API's description, the page bar's **Import**, then **API Description**, lists the project's OpenAPI and Swagger files (JSON or YAML): importing one adds a segment for each operation, with its summary and a request block (the first server's address, required query parameters and headers as `{name}`s, and a JSON body from its example or schema).
-
-**Database queries**: A `taskproxy-query` block runs SQL on one of the project's databases, set up on the **Databases** screen (SQL Server, PostgreSQL, MySQL, SQLite or SurrealDB, a place for each environment, passwords from variables). Its first lines may say `@connection Orders`, `@rows 500` and `@timeout 60`. A plain `sql` block runs the same way once the project has a database: on the only one, or on the one you choose when there are several. Write `{name}` without quotes, or `{name = 'example'}` with an example, for a value: it's sent as a parameter, never pasted into the SQL. Each value gets a line under the block, `name: field value`: what's typed in the field (on several lines when it needs them), kept for the block on this computer, or, left empty, the Page, Project or Global variable of its name, in that order, else its example, shown after the field (long ones as `som***com`); a PostgreSQL `DO` block's `DECLARE` lines set to plain values get fields too. **Run Query** shows the results as tables that sort by any column, with **Copy as CSV** and **Export CSV**; **Tables** lists the tables and columns, and **Write with AI** drafts the query from a question. A read can't change anything; a query that changes data asks first, and in a protected environment asks for the environment's name. See the Databases screen's help.
 
 ~~~md:A request that keeps a token
 ```taskproxy-request:Sign in
@@ -360,9 +461,26 @@ Content-Type: application/json
 ```
 ~~~
 
+**Database queries**: A `taskproxy-query` block runs SQL on one of the project's databases, set up on the **Databases** screen (SQL Server, PostgreSQL, MySQL, SQLite or SurrealDB, a place for each environment, passwords from variables). Its first lines may say `@connection Orders`, `@rows 500` and `@timeout 60`. A plain `sql` block runs the same way once the project has a database: on the only one, or on the one you choose when there are several. Write `{name}` without quotes, or `{name = 'example'}` with an example, for a value: it's sent as a parameter, never pasted into the SQL. Each value gets a line under the block, `name: field value`: what's typed in the field (on several lines when it needs them), kept for the block on this computer, or, left empty, the Page, Project or Global variable of its name, in that order, else its example, shown after the field (long ones as `som***com`); a PostgreSQL `DO` block's `DECLARE` lines set to plain values get fields too. **Run Query** shows the results as tables that sort by any column, with **Copy as CSV** and **Export CSV**; **Tables** lists the tables and columns, and **Write with AI** drafts the query from a question. A read can't change anything; a query that changes data asks first, and in a protected environment asks for the environment's name. See the Databases screen's help.
+
+~~~md:A query with a value to fill in
+```taskproxy-query:Latest orders
+@connection Orders
+@rows 50
+SELECT id, total FROM orders WHERE customer = {customer = 'Acme'} ORDER BY id DESC
+```
+~~~
+
 **Stale pages**: A page that names files of the project (as `scripts/deploy.ps1`) changed in git since the page last was shows a note saying which, so you can check it's still right.
 
 **Runbooks**: Add `runbook: "true"` to a page's front matter to make it a runbook: **Start Runbook** in its bar walks through it a step (segment) at a time, with Done and notes for each, and keeps the run as a record. See the Runbooks screen's help.
+
+```md:A runbook's front matter
+---
+title: "The site is down"
+runbook: "true"
+---
+```
 
 **Who to tell**: A `taskproxy-tell` block names who to tell and how, with the message to send, `{PLACEHOLDERS}` filled from the page's values:
 

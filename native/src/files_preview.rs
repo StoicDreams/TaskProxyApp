@@ -181,7 +181,10 @@ pub fn link_target(from: &str, url: &str) -> Option<Result<String, String>> {
         }
         None => url.to_string(),
     };
-    let path = url.split(['#', '?']).next().unwrap_or("").replace('\\', "/");
+    let path = taskproxy::services::page_import::percent_decode(url.split(['#', '?']).next().unwrap_or("")).replace('\\', "/");
+    // (A page's link to another page is that page's file, beside it)
+    let from_page = crate::files::markdown::is_page(from) && crate::shell::is_page_path(&path);
+    let path = if from_page { format!("{}.md", &path[1..]) } else { path };
     if path.is_empty() || path.contains(':') {
         return None;
     }
@@ -537,11 +540,21 @@ mod tests {
         assert_eq!(to("/LICENSE"), Some(Err("LICENSE".into())));
         assert_eq!(to("../../../outside.md"), None);
         assert_eq!(to("#top"), None);
+        assert_eq!(to("My%20File.md"), Some(Err("docs/guide/My File.md".into())));
         assert_eq!(to("javascript:alert(1)"), None);
         assert_eq!(
             link_target("a.md", "taskproxy-file:///docs/b.md#top"),
             Some(Err("docs/b.md".into()))
         );
+    }
+
+    /// A page's link to another page opens that page's file, beside it.
+    #[test]
+    fn a_link_to_a_page_is_its_file() {
+        let id = "3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47";
+        let link = format!("taskproxy-file:///{id}");
+        assert_eq!(link_target(".taskproxy/pages/p.md", &link), Some(Err(format!(".taskproxy/pages/{id}.md"))));
+        assert_eq!(link_target("docs/a.md", &link), Some(Err(id.to_string())), "only from a page");
     }
 
     /// A link a file writes on the project's own scheme is read from the project's top like any other: `..` can't

@@ -86,8 +86,50 @@ impl Emulator {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.max(2), rows.max(1));
         if (cols, rows) != (self.cols, self.rows) {
+            self.term.resize(Size { cols: self.cols, rows });
+            let narrower = (cols < self.cols).then(|| (self.term.grid().history_size(), self.cursor_row_at(cols)));
             self.term.resize(Size { cols, rows });
+            if let Some((scrolled_away, cursor_row)) = narrower {
+                self.keep_wrapped_in_sight(cols, rows, scrolled_away, cursor_row);
+            }
             (self.cols, self.rows) = (cols, rows);
+        }
+    }
+
+    /// The screen's row the cursor would be on were the screen `cols` wide, its lines wrapped again from its top.
+    fn cursor_row_at(&self, cols: usize) -> usize {
+        let grid = self.term.grid();
+        let cursor = grid.cursor.point;
+        let (mut rows, mut length) = (0, 0);
+        for line in 0..cursor.line.0 {
+            let row = &grid[Line(line)];
+            if row[grid.last_column()].flags.contains(Flags::WRAPLINE) {
+                length += grid.columns();
+            } else {
+                length += (0..grid.columns()).rev().find(|col| row[Column(*col)].c != ' ').map_or(0, |col| col + 1);
+                rows += length.div_ceil(cols).max(1);
+                length = 0;
+            }
+        }
+        rows + (length + cursor.column.0) / cols
+    }
+
+    /// Made narrower, the screen kept its last rows, each row a line wrapped onto sending one up out of sight though
+    /// the rows under the cursor were empty: as many come back as there's room for, and none that had scrolled away
+    /// before (`scrolled_away` rows had; `cursor_row` is where the cursor would be had none gone up).
+    fn keep_wrapped_in_sight(&mut self, cols: usize, rows: usize, scrolled_away: usize, cursor_row: usize) {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let grid = self.term.grid();
+        let at = grid.cursor.point.line.0.max(0) as usize;
+        let empty = (at + 1..rows).rev().take_while(|line| grid[Line(*line as i32)].is_clear()).count();
+        let gone = if scrolled_away == 0 { grid.history_size() } else { cursor_row.saturating_sub(at).min(grid.history_size()) };
+        let back = gone.min(empty);
+        if back > 0 {
+            // (A taller screen takes rows back from above, and a shorter one drops the empty ones at its end)
+            self.term.resize(Size { cols, rows: rows + back });
+            self.term.resize(Size { cols, rows });
         }
     }
 
@@ -393,6 +435,37 @@ mod tests {
         emulator.to_grid(&mut grid);
         assert_eq!((grid.cols, grid.rows), (30, 4));
         assert_eq!(text(&grid, 0), "100%");
+    }
+
+    /// A line a narrower screen wraps stays in sight while there's room under it, as does what's after a clear, and
+    /// nothing scrolled away comes back (2027-01-02: each row wrapped went up out of sight, a run's first line lost
+    /// over an empty screen).
+    #[test]
+    fn a_line_wrapped_by_a_narrower_screen_stays_in_sight_while_there_is_room() {
+        let mut grid = TerminalGrid::new(40, 6);
+        let mut emulator = Emulator::new(40, 6);
+        emulator.feed("first line is thirty long here\r\nsecond\r\n");
+        emulator.resize(20, 6);
+        emulator.to_grid(&mut grid);
+        assert_eq!((0..4).map(|row| text(&grid, row)).collect::<Vec<_>>(), ["first line is thirty", " long here", "second", ""]);
+        assert_eq!((emulator.rows_above(), grid.cursor.row), (0, 3));
+        emulator.resize(40, 6);
+        emulator.to_grid(&mut grid);
+        assert_eq!((text(&grid, 0), text(&grid, 1), grid.cursor.row), ("first line is thirty long here".into(), "second".into(), 2));
+
+        // Full: what has no room scrolls away as ever
+        let mut full = Emulator::new(40, 3);
+        full.feed("one\r\nfirst line is thirty long here\r\nlast");
+        full.resize(20, 3);
+        full.to_grid(&mut grid);
+        assert_eq!((text(&grid, 0), text(&grid, 2), full.rows_above()), ("first line is thirty".into(), "last".into(), 1));
+
+        // Scrolled away before a clear: it stays away
+        let mut cleared = Emulator::new(40, 4);
+        cleared.feed("a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b[2J\x1b[Hfirst line is thirty long here\r\n");
+        cleared.resize(20, 4);
+        cleared.to_grid(&mut grid);
+        assert_eq!((text(&grid, 0), text(&grid, 1), grid.cursor.row), ("first line is thirty".into(), " long here".into(), 2));
     }
 
     #[test]
