@@ -497,8 +497,8 @@ mod tests {
         assert!(s.next(0, Vec::new()).is_some());
         let at = s.out.as_ref().unwrap().access.find_label("Press").unwrap().rect.center();
         let button = |down: bool| json!({ "t": "button", "b": 0, "down": down, "x": at.x, "y": at.y });
-        apply_input(&mut s, &json!({ "events": [button(true), button(false), button(true), button(false)] }));
-        // (Each draw_settled stops after a few frames' time on a slow computer, asking to go on at once)
+        apply_input(&mut s, &json!({ "events": [button(true), button(false), button(true), button(false), { "t": "leave" }] }));
+        // (A finger lifted leaves with its tap, which still clicks. Each draw_settled stops after a few frames' time on a slow computer, asking to go on at once)
         s.draw_settled(&mut ui);
         while s.again.is_some_and(|again| again <= Instant::now()) {
             s.draw_settled(&mut ui);

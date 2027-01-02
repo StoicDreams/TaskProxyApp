@@ -1218,7 +1218,7 @@ impl Shell {
         if !ui.max_rect().contains(at) || except.is_some_and(|r| r.contains(at)) || self.floating.iter().any(|r| r.contains(at)) || ui.ctx().on_popup(at) {
             return;
         }
-        if (!self.tools_docked || self.phone) && own != Some("tools") && self.panel.is_some() {
+        if self.tools_over_page() && own != Some("tools") && self.panel.is_some() {
             self.set_panel(None);
         }
         if !self.nav_docked && !self.phone && own != Some("nav") && self.nav_open {
@@ -1227,6 +1227,11 @@ impl Shell {
         if own != Some("menu") {
             self.start_menu = false;
         }
+    }
+
+    /// Whether Tools, while open, is over the page rather than beside it: floating, or on a phone.
+    fn tools_over_page(&self) -> bool {
+        self.phone || !self.tools_docked
     }
 
     fn set_panel(&mut self, panel: Option<Panel>) {
@@ -1244,6 +1249,10 @@ impl Shell {
             (self.tools_docked, self.tools_dock_on_open, changed) = (false, true, true);
         } else if !was_open && opens && self.tools_dock_on_open {
             (self.tools_docked, self.tools_dock_on_open, changed) = (true, false, true);
+        }
+        // (Opened over the page, it takes the start menu's place: the menu would stay open under it)
+        if !was_open && opens && self.tools_over_page() {
+            self.start_menu = false;
         }
         let switched = panel.is_some() && panel != self.panel;
         self.panel = panel;
@@ -3420,6 +3429,11 @@ impl Shell {
         });
         if opened {
             self.start_menu = !self.start_menu;
+            // (Tools over the page would cover the menu, and the logo's own press doesn't close it: the logo is a popup.
+            // 2027-01-01: on a phone with Tools open, the menu showed for a frame and was then under it)
+            if self.start_menu && self.tools_over_page() && self.panel.is_some() {
+                self.set_panel(None);
+            }
         }
     }
 
@@ -5999,6 +6013,40 @@ mod tests {
         shell.borrow_mut().go("/logs");
         window.steps(40);
         assert_eq!(shell.borrow().panel, None);
+    }
+
+    /// On a phone the start menu and Tools take each other's place: neither opens under the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phones_start_menu_and_tools_take_each_others_place() {
+        let (mut window, shell, _app, _dir) = phone().await;
+        window.click(Role::Button, "Tools").steps(40);
+        assert!(shell.borrow().panel.is_some());
+        window.click(Role::Button, "Open the start menu").steps(40);
+        assert!(shell.borrow().start_menu && shell.borrow().panel.is_none(), "the menu, with Tools closed");
+        window.click(Role::Button, "Logs").steps(40);
+        assert_eq!(shell.borrow().native_page, Some(NativePage::Logs), "the menu takes the tap");
+        window.click(Role::Button, "Open the start menu").steps(40);
+        window.click(Role::Button, "Tools").steps(40);
+        assert!(!shell.borrow().start_menu && shell.borrow().panel.is_some(), "Tools, with the menu closed");
+    }
+
+    /// Tools floating over the page on the computer closes as the start menu opens, as a press anywhere else closes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn floating_tools_close_as_the_start_menu_opens() {
+        let (app, dir) = app();
+        open_with(&app, dir.path(), "[]").await;
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        let (drawn, size) = (shell.clone(), vec2(1000.0, 700.0));
+        let mut window = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        window.set_size(size).steps(2);
+        {
+            let mut shell = shell.borrow_mut();
+            (shell.nav_open, shell.nav_docked, shell.tools_docked) = (false, false, false);
+            shell.open_screen("terminals", None, None);
+        }
+        window.steps(40);
+        window.click(Role::Button, "Open the start menu").steps(40);
+        assert!(shell.borrow().start_menu && shell.borrow().panel.is_none());
     }
 
     /// A phone's bar has the buttons used most in the window, and the start menu the rest, with the project and the
