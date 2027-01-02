@@ -912,6 +912,17 @@ fn git_page(r: &mut Recorder) -> Result<(), String> {
     r.settle(Duration::from_secs(8))
 }
 
+/// A workspace of three repositories opened as the project, as another window would: this one goes with it at its next
+/// frame.
+fn open_workspace(app: &AppCtx) -> Result<(), String> {
+    let root = taskproxy::shell_view::open_project_path(app).unwrap_or_default();
+    let path = crate::demo::make_workspace(std::path::Path::new(&root))?;
+    taskproxy::shell_view::testing::remember_project(app, "Acme Platform", &path);
+    call(app, "get_project_data", serde_json::json!({ "project": { "name": "Acme Platform", "path": path } }))?;
+    call(app, "patch_app_data", serde_json::json!({ "patch": { "set": { "app-current-project": { "display": "Acme Platform", "value": path } } }, "screen": "record" }))?;
+    Ok(())
+}
+
 /// The project trusted (its log sources read a server), with the demo's ColdFusion logs as its sources
 /// (`demo::log_sources`), read from a played server (`demo::play_log_server`), and Logs open.
 fn logs_page(r: &mut Recorder) -> Result<(), String> {
@@ -1433,15 +1444,10 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Tab, "Installed Models", 1800)
     }),
     ("git-repos", |r| {
-        // A workspace of three repositories, opened as the project
-        let app = r.app.clone();
-        let root = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
-        let path = crate::demo::make_workspace(std::path::Path::new(&root))?;
-        {
-            taskproxy::shell_view::testing::remember_project(&app, "Acme Platform", &path);
-        }
-        call(&app, "get_project_data", serde_json::json!({ "project": { "name": "Acme Platform", "path": path } }))?;
-        call(&app, "patch_app_data", serde_json::json!({ "patch": { "set": { "app-current-project": { "display": "Acme Platform", "value": path } } }, "screen": "record" }))?;
+        open_workspace(&r.app)?;
+        // (The window goes to the project's page as it opens, so to the Git Controller only after: 2027-01-01, it went
+        // first, and was left on Settings)
+        r.frame(UiInput::default())?;
         git_page(r)
     }, |r| {
         r.click(Role::ComboBox, "Repo", 900)?;
@@ -2618,6 +2624,12 @@ fn only_of(args: &[String], videos: bool) -> Result<Option<&str>, String> {
     Err(format!("No loop or video is named {name}."))
 }
 
+/// What's said last when some weren't recorded, among the many that were, and how to record only those.
+fn not_recorded(failed: &[&str]) -> Option<String> {
+    let each: Vec<String> = failed.iter().map(|name| format!("./PowerShell/screenshots.ps1 -Only {name}")).collect();
+    (!failed.is_empty()).then(|| format!("Not recorded: {}. The rest are. Once what stopped it is fixed, record only what's missing:\n  {}", failed.join(", "), each.join("\n  ")))
+}
+
 pub fn run(args: &[String]) -> i32 {
     let Some(folder) = arg(args, "--record").map(std::path::PathBuf::from) else {
         eprintln!("--record needs a folder to write the loops to.");
@@ -2639,7 +2651,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     taskproxy::app::set_runtime(runtime.handle().clone());
-    let mut failed = 0;
+    let mut failed = Vec::new();
     // Loops into --record's folder, videos into --videos' (each only when it's given)
     let lists = [(Some(&folder), LOOPS, (400, 1200)), (videos.as_ref(), VIDEOS, (0, 600))];
     for (into, list, held) in lists {
@@ -2658,13 +2670,16 @@ pub fn run(args: &[String]) -> i32 {
             match result {
                 Ok(()) => println!("Recorded {name}"),
                 Err(err) => {
-                    failed += 1;
+                    failed.push(*name);
                     eprintln!("{name} wasn't recorded: {err}");
                 }
             }
         }
     }
-    i32::from(failed > 0)
+    if let Some(said) = not_recorded(&failed) {
+        eprintln!("{said}");
+    }
+    i32::from(!failed.is_empty())
 }
 
 #[cfg(test)]
@@ -2798,6 +2813,40 @@ mod tests {
         harness.click(Role::Button, DEPENDENCY_NOTICE).steps(3);
         let all = harness.tree().dump();
         assert!(all.contains("Command injection in lodash's template"), "{all}");
+    }
+
+    /// The Git Controller's Repo list shows the workspace's repos (2027-01-01: the window follows a project opened
+    /// elsewhere to its page, which left the loop on Settings and failed the website's media).
+    #[test]
+    fn the_git_repos_loop_shows_the_workspaces_repos() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let demo = demo(&runtime).unwrap();
+        let _entered = runtime.enter();
+        let shell = Rc::new(RefCell::new(Shell::new(demo.app.clone(), Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let size = vec2(W as f32, H as f32);
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        harness.set_size(size).steps(2);
+        open_workspace(&demo.app).unwrap();
+        harness.step();
+        shell.borrow_mut().go("/git-controller");
+        let started = std::time::Instant::now();
+        while harness.query(Role::ComboBox, "Repo").is_none() {
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", harness.tree().dump());
+            std::thread::sleep(Duration::from_millis(5));
+            harness.step();
+        }
+        harness.click(Role::ComboBox, "Repo").steps(2);
+        for repo in ["storefront", "ui-kit"] {
+            assert!(harness.query(Role::ListBoxOption, repo).is_some(), "{repo}: {}", harness.tree().dump());
+        }
+    }
+
+    #[test]
+    fn what_wasnt_recorded_is_said_with_how_to_record_it() {
+        assert_eq!(not_recorded(&[]), None);
+        let said = not_recorded(&["git-repos", "jira/issue"]).unwrap();
+        assert!(said.starts_with("Not recorded: git-repos, jira/issue.") && said.ends_with("-Only git-repos\n  ./PowerShell/screenshots.ps1 -Only jira/issue"), "{said}");
     }
 
     /// The Tests loop's demo: Vitest's played list finds the storefront's tests, and its played run fails the discount
