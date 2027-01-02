@@ -1862,9 +1862,9 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Search", 700)?;
         r.type_into(Role::TextInput, "Search the project", "deploy", 90)?;
         r.wait(1800)?;
-        // (Every file too, beside the pages)
+        // (Pages and files at first; then the pages alone, then the page shown)
         r.click(Role::ToggleButton, "All Files", 2500)?;
-        r.click(Role::ToggleButton, "This Page", 2200)
+        r.click(Role::ToggleButton, "All Pages", 2200)
     }),
     ("runbook", |r| {
         let root = taskproxy::shell_view::open_project_path(&r.app).unwrap_or_default();

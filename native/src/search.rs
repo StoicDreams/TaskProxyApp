@@ -87,7 +87,7 @@ pub struct Choices {
 
 impl Default for Choices {
     fn default() -> Self {
-        Choices { scopes: vec![String::from("page"), String::from("pages")], case_sensitive: false, whole_word: false, regex: false, include: String::new(), exclude: String::new() }
+        Choices { scopes: ["page", "pages", "files"].map(String::from).to_vec(), case_sensitive: false, whole_word: false, regex: false, include: String::new(), exclude: String::new() }
     }
 }
 
@@ -159,10 +159,10 @@ impl SearchPanel {
         SearchPanel { app, wake, inbox: Arc::default(), open: false, focus_field: false, text: String::new(), chosen: None, results: None, asked: 0, asked_for: None, changed_at: None, selected: 0, rect, grab: None, project: None, across: None }
     }
 
-    /// Opens it (or closes it, open), the field focused; with `text` and `scope` (Files' Search: All Files, its
-    /// selection), searching that.
-    pub fn toggle(&mut self, text: Option<String>, scope: Option<&str>) {
-        if self.open && text.is_none() && scope.is_none() {
+    /// Opens it (or closes it, open with no `text` given), the field focused, with each of `scopes` turned on where
+    /// it's off; with `text` (Files' selection), searching that.
+    pub fn toggle(&mut self, text: Option<String>, scopes: &[&str]) {
+        if self.open && text.is_none() {
             self.open = false;
             return;
         }
@@ -172,10 +172,11 @@ impl SearchPanel {
             self.text = text;
             self.changed_at = Some(f64::NEG_INFINITY);
         }
-        if let Some(scope) = scope {
+        if !scopes.is_empty() {
             let mut choices = self.choices();
-            if !choices.scopes.iter().any(|s| s == scope) {
-                choices.scopes.push(scope.to_string());
+            let off: Vec<String> = scopes.iter().filter(|scope| !choices.scopes.iter().any(|s| s == *scope)).map(|scope| scope.to_string()).collect();
+            if !off.is_empty() {
+                choices.scopes.extend(off);
                 self.keep(choices);
             }
             self.changed_at = Some(f64::NEG_INFINITY);
@@ -531,7 +532,7 @@ mod tests {
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let panel = std::rc::Rc::new(std::cell::RefCell::new(SearchPanel::new(app, Arc::new(|| {}))));
-        panel.borrow_mut().toggle(None, None);
+        panel.borrow_mut().toggle(None, &[]);
         let went: std::rc::Rc<std::cell::RefCell<Vec<Go>>> = Default::default();
         let (drawn, kept) = (panel.clone(), went.clone());
         let mut h = Harness::new(move |ui| {
@@ -542,8 +543,7 @@ mod tests {
         });
         h.set_size(vec2(1200.0, 900.0)).step();
         h.pass_time(1.0).steps(2);
-        // All Files on as well as All Pages
-        h.click(Role::ToggleButton, "All Files").step();
+        // (All Files is on from the start, as All Pages is)
         h.focus(Role::TextInput, "Search the project");
         h.type_text("rollout");
         let started = std::time::Instant::now();
@@ -553,7 +553,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(h.tree().dump().contains("Deploying (1)"), "{}", h.tree().dump());
-        assert!(panel.borrow().choices().scopes.contains(&String::from("files")), "the choice kept");
+        assert!(panel.borrow().choices().scopes.contains(&String::from("files")), "All Files on without being chosen");
         h.press(fabric_ui::Key::Down).step();
         h.press(fabric_ui::Key::Enter).step();
         assert_eq!(went.borrow().clone(), vec![Go::File { path: String::from("notes.txt"), line: 0, ch: 0, end_ch: 7, found: Found::new("rollout", false) }], "the second result: the file, after the page");
@@ -572,7 +572,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let panel = std::rc::Rc::new(std::cell::RefCell::new(SearchPanel::new(app.clone(), Arc::new(|| {}))));
-        panel.borrow_mut().toggle(None, None);
+        panel.borrow_mut().toggle(None, &[]);
         let drawn = panel.clone();
         let mut h = Harness::new(move |ui| {
             let area = ui.max_rect();
@@ -613,7 +613,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let panel = std::rc::Rc::new(std::cell::RefCell::new(SearchPanel::new(app, Arc::new(|| {}))));
-        panel.borrow_mut().toggle(None, None);
+        panel.borrow_mut().toggle(None, &[]);
         let drawn = panel.clone();
         let mut h = Harness::new(move |ui| {
             let area = ui.max_rect();

@@ -2204,7 +2204,7 @@ impl Shell {
     /// The header's Search over the page (Files' Search Every File opening it too), and the place a result opens.
     fn search_ui(&mut self, ui: &mut Ui) {
         if let Some(text) = self.files.open_search.take() {
-            self.search.toggle(Some(text), Some("files"));
+            self.search.toggle(Some(text), &["files"]);
         }
         if shell_view::open_project(&self.app).is_none() {
             self.search.open = false;
@@ -3053,10 +3053,11 @@ impl Shell {
         if self.whole && self.peer_has_keys() {
             return;
         }
-        // Search, wherever focus is, by the keymap: the editor's selection searched in Files
+        // Search, wherever focus is, by the keymap: the editor's selection searched in Files. All Pages and All Files
+        // come on with it (2027-01-02: with All Files left off, what was typed was never found in the files)
         if ui.action("search.open") && shell_view::open_project(&self.app).is_some() {
             let selection = (self.native_page == Some(NativePage::Files)).then(|| self.files.selection_text()).flatten();
-            self.search.toggle(selection, None);
+            self.search.toggle(selection, &["pages", "files"]);
         }
         // The AI Guide's Tools tab, wherever focus is, by the keymap: opened, or closed when it shows
         if ui.action("ai.guide") {
@@ -3114,7 +3115,7 @@ impl Shell {
             let icon = "magnifying-glass|theme:info|fill|backing|bordered";
             let r = if self.phone { crate::icons::button_tip(ui, icon, 38.0, "Search", &tip) } else { crate::icons::labeled_button(ui, icon, 38.0, "Search", &tip) };
             if r.clicked() {
-                self.search.toggle(None, None);
+                self.search.toggle(None, &[]);
             }
         }
         if project_open && rest {
@@ -4891,6 +4892,39 @@ mod tests {
             assert_eq!(shell.borrow().panel, Some(Panel::AiGuide), "the AI Guide opens from the {name}");
             shell.borrow_mut().set_panel(Some(Panel::Variables));
         }
+    }
+
+    /// Search's keys turn on All Pages and All Files where they're off, what else is chosen kept; the header's button
+    /// opens it as it was left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn searchs_keys_turn_on_all_pages_and_all_files() {
+        use fabric_ui::{Key, Modifiers};
+        let (app, dir) = app();
+        open(&app, dir.path()).await;
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
+        h.set_size(vec2(900.0, 700.0)).steps(2);
+        let on = |h: &Harness, name: &str| h.get(Role::ToggleButton, name).selected == Some(true);
+        let keys = Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE };
+        shell.borrow_mut().search.toggle(None, &[]);
+        h.step();
+        h.pass_time(1.0).steps(2);
+        assert!(on(&h, "All Pages") && on(&h, "All Files"), "both on from the start");
+        for name in ["All Pages", "All Files", "Pending Changes"] {
+            h.click(Role::ToggleButton, name).step();
+        }
+        shell.borrow_mut().search.toggle(None, &[]);
+        h.steps(2);
+        shell.borrow_mut().search.toggle(None, &[]);
+        h.step();
+        h.pass_time(1.0).steps(2);
+        assert!(!on(&h, "All Pages") && !on(&h, "All Files"), "as left, from its button");
+        h.shortcut(keys, Key::F).step();
+        assert!(!shell.borrow().search.open, "the keys close it, open");
+        h.shortcut(keys, Key::F).step();
+        h.pass_time(1.0).steps(2);
+        assert!(on(&h, "All Pages") && on(&h, "All Files") && on(&h, "Pending Changes"), "{}", h.tree().dump());
     }
 
     #[test]
