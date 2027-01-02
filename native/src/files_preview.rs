@@ -319,13 +319,46 @@ pub fn read_image(app: &taskproxy::app::AppCtx, path: &str) -> Result<DecodedIma
     taskproxy::shell_view::project_file_bytes(app, path, MOST_IMAGE_BYTES).and_then(|bytes| decode_image(&bytes))
 }
 
-/// An image file's bytes decoded, fitted to what a texture may be (off the window's thread).
+/// An image file's bytes decoded, or an SVG drawn, fitted to what a texture may be (off the window's thread).
 pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, String> {
     unpanicked(|| {
+        if let Some(text) = svg_text(bytes) {
+            return svg_at_own_size(text).map_err(|err| format!("This image couldn't be read: {err}"));
+        }
         fabric_ui::images::decode(bytes)
             .map(fit)
             .map_err(|err| format!("This image couldn't be read: {err:?}"))
     })
+}
+
+/// A file's text, when it's an SVG.
+fn svg_text(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?.trim_start_matches('\u{feff}').trim_start();
+    (text.starts_with('<') && text.contains("<svg")).then_some(text)
+}
+
+/// `text`, an SVG, drawn as wide as its `width` says, as a browser shows it in a page; one with no width in pixels,
+/// which a browser stretches to its room, is drawn large.
+fn svg_at_own_size(text: &str) -> Result<DecodedImage, String> {
+    let (w, h) = fabric_ui::svg::size(text).map_err(|err| format!("{err:?}"))?;
+    let root = text.split_once("<svg").and_then(|(_, rest)| rest.split_once('>')).map_or("", |(root, _)| root);
+    let width = root
+        .split_ascii_whitespace()
+        .find_map(|attr| attr.strip_prefix("width="))
+        .and_then(|value| value.trim_matches(['"', '\'', '/']).trim_end_matches("px").parse::<f32>().ok())
+        .filter(|width| width.is_finite() && *width > 0.0);
+    let scale = width.map_or(SVG_PREVIEW_PX / w.max(h), |width| width / w).min(MOST_SIDE as f32 / w.max(h));
+    let side = |units: f32| ((units * scale).round() as u32).max(1);
+    fabric_ui::svg::rasterize(text, side(w), side(h)).map_err(|err| format!("{err:?}"))
+}
+
+/// A picture file's bytes as the clipboard takes them: an SVG drawn into a PNG, any other as it is.
+pub fn copyable_picture(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if svg_text(&bytes).is_none() {
+        return Ok(bytes);
+    }
+    let image = decode_image(&bytes)?;
+    taskproxy::services::png_of(image.width, image.height, image.rgba)
 }
 
 /// Runs a decoder on a file's bytes, off the window's thread: a decoder that panics on a file it doesn't expect gives
@@ -464,6 +497,20 @@ mod tests {
         let failed: Result<(), String> = unpanicked(|| std::panic::panic_any(7));
         assert_eq!(failed, Err(String::from("This file couldn't be read.")));
         assert_eq!(unpanicked(|| Ok(2)), Ok(2));
+    }
+
+    /// A page's SVG picture was refused as unreadable, though Files drew the same file (2027-01-01).
+    #[test]
+    fn an_svg_picture_is_drawn_at_its_width_and_copied_as_a_png() {
+        let sized = br##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 20" width="30" height="60"><rect width="10" height="20" fill="#ff0000"/></svg>"##;
+        let image = decode_image(sized).unwrap();
+        assert_eq!((image.width, image.height, &image.rgba[..4]), (30, 60, &[255, 0, 0, 255][..]));
+        let unsized_ = decode_image(br##"<svg viewBox="0 0 2 1" stroke-width="3"><path d="M0 0h2v1H0z"/></svg>"##).unwrap();
+        assert_eq!((unsized_.width, unsized_.height), (1024, 512));
+        let png = copyable_picture(sized.to_vec()).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        assert_eq!(copyable_picture(png.clone()).unwrap(), png);
+        assert!(decode_image(b"<svg").is_err());
     }
 
     #[test]

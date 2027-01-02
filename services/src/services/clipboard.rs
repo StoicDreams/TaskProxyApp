@@ -144,7 +144,7 @@ pub(crate) async fn read_media(os: Arc<dyn Os>) -> Result<Pasted, String> {
 }
 
 /// RGBA pixels as a PNG file's bytes.
-pub(crate) fn png_of(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
+pub fn png_of(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
     let image = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(|| String::from("The pasted picture could not be read."))?;
     let mut bytes = std::io::Cursor::new(Vec::new());
     image.write_to(&mut bytes, image::ImageFormat::Png).map_err(|err| format!("The pasted picture could not be kept: {err}"))?;

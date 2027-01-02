@@ -753,7 +753,7 @@ impl PageMedia {
                 let (app, path) = (app.clone(), path.clone());
                 taskproxy::app::spawn_blocking(move || taskproxy::shell_view::project_file_bytes(&app, &path, crate::files::preview::MOST_IMAGE_BYTES)).await.map_err(|err| err.to_string()).and_then(|r| r)
             };
-            let result = match read {
+            let result = match read.and_then(crate::files::preview::copyable_picture) {
                 Ok(bytes) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "copy_image", taskproxy::commands::Args::raw(bytes, HashMap::new())).await.map(|_| ()),
                 Err(err) => Err(err),
             };

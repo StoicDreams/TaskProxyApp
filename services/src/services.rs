@@ -7,6 +7,7 @@ pub(crate) mod browser;
 pub mod cdn_docs;
 pub(crate) mod ci_status;
 pub(crate) mod clipboard;
+pub use clipboard::png_of;
 pub(crate) mod commit_queue;
 pub(crate) mod emojis;
 pub mod embeddings;
