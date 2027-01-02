@@ -5825,9 +5825,9 @@ dependencies = [
 
 [[package]]
 name = "proxsh"
-version = "0.1.16"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33af34aab6942146f8451f94719914edb01ad189610f788b3e935de3ae89be7c"
+checksum = "99fe648463e2c0f10f1ddbbb6bd07d3be57c9b981e5e11fd6b40ae4cdfd2f44f"
 dependencies = [
  "fabric_regex",
 ]
@@ -7340,7 +7340,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "taskproxy"
-version = "0.4.62"
+version = "0.4.63"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7436,7 +7436,7 @@ dependencies = [
 
 [[package]]
 name = "taskproxy-native"
-version = "0.4.62"
+version = "0.4.63"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
